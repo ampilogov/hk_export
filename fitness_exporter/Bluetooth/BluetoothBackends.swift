@@ -219,6 +219,40 @@ final class GenericBackend: NSObject, CBPeripheralDelegate, BluetoothBackend {
         }
     }
 
+    /// Standard 2A37 layout. Bit 2 advertises contact support and bit 1 is
+    /// meaningful only if bit 2 is set. Ignore a truncated notification as a
+    /// unit so a partial RR interval cannot masquerade as a healthy stream.
+    static func heartRateSample(from data: Data) -> HRSample? {
+        var bytes = data.makeIterator()
+        guard let flags = bytes.next(), let low = bytes.next() else { return nil }
+        var bpm = Int(low)
+        if flags & 0x01 != 0 {
+            guard let high = bytes.next() else { return nil }
+            bpm |= Int(high) << 8
+        }
+        let supported = flags & 0x04 != 0
+        var energy: UInt?
+        if flags & 0x08 != 0 {
+            guard let low = bytes.next(), let high = bytes.next() else { return nil }
+            energy = UInt(low) | UInt(high) << 8
+        }
+        var intervals: [Double] = []
+        if flags & 0x10 != 0 {
+            while let low = bytes.next() {
+                guard let high = bytes.next() else { return nil }
+                intervals.append(Double(UInt16(low) | UInt16(high) << 8) / 1024)
+            }
+            guard !intervals.isEmpty else { return nil }
+        }
+        return HRSample(
+            value: bpm,
+            contactSupported: supported,
+            contactDetected: supported ? (flags & 0x02 != 0) : nil,
+            energyExpended: energy,
+            rrIntervals: intervals
+        )
+    }
+
     func process(
         peripheral: CBPeripheral,
         didUpdateValueFor characteristic: CBCharacteristic,
@@ -232,7 +266,7 @@ final class GenericBackend: NSObject, CBPeripheralDelegate, BluetoothBackend {
         didUpdateValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        guard let data = characteristic.value else { return }
+        guard error == nil, let data = characteristic.value else { return }
         let timestamp = Date()
         switch characteristic.uuid {
         case BluetoothUUID.batteryLevel:
@@ -244,42 +278,7 @@ final class GenericBackend: NSObject, CBPeripheralDelegate, BluetoothBackend {
                 eventSubject.send(event)
             }
         case BluetoothUUID.heartRateMeasurement:
-            let bytes = [UInt8](data)
-            guard !bytes.isEmpty else { return }
-            let flags = bytes[0]
-            var index = 1
-            let heartRate: Int
-            if flags & 0x01 != 0 {
-                let raw = UInt16(bytes[index]) | UInt16(bytes[index + 1]) << 8
-                heartRate = Int(raw)
-                index += 2
-            } else {
-                heartRate = Int(bytes[index])
-                index += 1
-            }
-            let contactSupported = (flags & 0x02) != 0
-            let contactDetected = (flags & 0x04) != 0
-            var energyExpended: UInt? = nil
-            if flags & 0x08 != 0 {
-                let raw = UInt16(bytes[index]) | UInt16(bytes[index + 1]) << 8
-                energyExpended = UInt(raw)
-                index += 2
-            }
-            var rrList: [Double] = []
-            if flags & 0x10 != 0 {
-                while index + 1 < bytes.count {
-                    let rrRaw = UInt16(bytes[index]) | UInt16(bytes[index + 1]) << 8
-                    rrList.append(Double(rrRaw) / 1024.0)
-                    index += 2
-                }
-            }
-            let hr = HRSample(
-                value: heartRate,
-                contactSupported: contactSupported,
-                contactDetected: contactDetected,
-                energyExpended: energyExpended,
-                rrIntervals: rrList
-            )
+            guard let hr = Self.heartRateSample(from: data) else { return }
             let event = SensorEvent(
                 timestamp: timestamp,
                 data: .hrSamples(HRSamples(samples: [hr]))

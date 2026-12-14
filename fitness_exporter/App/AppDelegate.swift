@@ -125,6 +125,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         }
 
         UNUserNotificationCenter.current().delegate = self
+        TreadmillSession.shared.begin()
 
         return true
     }

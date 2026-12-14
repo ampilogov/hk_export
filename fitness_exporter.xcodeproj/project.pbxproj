@@ -37,16 +37,30 @@
 		ACDEF2242F7777AA00BEEF01 /* UploadCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACDEF2232F7777AA00BEEF01 /* UploadCore.swift */; };
 		ACE49DE12D0AAD9B0003EE5E /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACE49DE02D0AAD970003EE5E /* AppDelegate.swift */; };
 		ACF0E0022F77700100AAA111 /* HRVEventBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF0E0012F77700100AAA111 /* HRVEventBridge.swift */; };
+		C4F48A8DB6749C054B1AA6D1 /* TreadmillView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35568ACAC57A543B819D251A /* TreadmillView.swift */; };
+		50317949A1890FA5C80A5BBD /* TreadmillCharts.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2842F717EDA5C1921BA196A /* TreadmillCharts.swift */; };
+		AB51C1F3584BFB155EED7267 /* TreadmillTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE61AAA7E9180164FE05E3D6 /* TreadmillTelemetry.swift */; };
+		F17DE1B79E7098D8131CC67A /* TreadmillState.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4E203419E1258385BC98DE6 /* TreadmillState.swift */; };
+		D137B2A72F5F07C06EC2A267 /* TreadmillSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6521B6EA5B3D266E4E0D35E /* TreadmillSession.swift */; };
+		5BFAB1B3930CEEBD5CD1321C /* TreadmillHealthWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D4F551ED1693C2DE22371F2 /* TreadmillHealthWriter.swift */; };
+		A2AD655302607B049CAF48D8 /* TreadmillBluetooth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8012CF418FC800B1B3F6A66C /* TreadmillBluetooth.swift */; };
 		ACF1A0013ABCDEFF00AAA100 /* ContinuousRecordingAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF1A0003ABCDEFF00AAA100 /* ContinuousRecordingAttributes.swift */; };
 		ACF1A0113ABCDEFF00AAA100 /* ContinuousRecordingLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF1A0103ABCDEFF00AAA100 /* ContinuousRecordingLiveActivity.swift */; };
 		ACF1A0123ABCDEFF00AAA100 /* fitness_exporterLiveActivityBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF1A00F3ABCDEFF00AAA100 /* fitness_exporterLiveActivityBundle.swift */; };
 		ACF1A0153ABCDEFF00AAA100 /* fitness_exporterLiveActivity.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = ACF1A00E3ABCDEFF00AAA100 /* fitness_exporterLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		ACF2B0023ABCDEFF00AAA200 /* RecordingReliability.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF2B0013ABCDEFF00AAA200 /* RecordingReliability.swift */; };
 		ACF2C0033ABCDEFF00AAA300 /* SensorBagCompatibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF2C0023ABCDEFF00AAA300 /* SensorBagCompatibilityTests.swift */; };
+		88C8A26729F59BEBCBC6EAEE /* TreadmillStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63A06427A9ED6885CDC261AF /* TreadmillStateTests.swift */; };
+		DAF3BA470DC6BC3821D62A6D /* TreadmillHealthWriterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B8945145BFD1D26C25ADD34 /* TreadmillHealthWriterTests.swift */; };
+		EF745AA1F2D88E4E6DDC95A2 /* TreadmillBluetoothTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D158DE9C0609F855D0E26B9B /* TreadmillBluetoothTests.swift */; };
 		ACF2D0023ABCDEFF00AAA400 /* UploadCompletionIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF2D0013ABCDEFF00AAA400 /* UploadCompletionIndex.swift */; };
 		ACF2E0023ABCDEFF00AAA500 /* SensorBagBackfillIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF2E0013ABCDEFF00AAA500 /* SensorBagBackfillIndex.swift */; };
 		ACF2F0023ABCDEFF00AAA600 /* ImmediateUploadQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF2F0013ABCDEFF00AAA600 /* ImmediateUploadQueue.swift */; };
 		ACF300023ABCDEFF00AAA700 /* BackgroundFileUpload.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF300013ABCDEFF00AAA700 /* BackgroundFileUpload.swift */; };
+		ACF310003ABCDEFF00AAA801 /* TreadmillRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF310003ABCDEFF00AAA800 /* TreadmillRecorder.swift */; };
+		ACF310013ABCDEFF00AAA801 /* Treadmill.pb.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF310013ABCDEFF00AAA800 /* Treadmill.pb.swift */; };
+		ACF310023ABCDEFF00AAA801 /* TreadmillRecorderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF310023ABCDEFF00AAA800 /* TreadmillRecorderTests.swift */; };
+		ACF310103ABCDEFF00AAA800 /* SwiftProtobuf in Frameworks */ = {isa = PBXBuildFile; productRef = ACF310113ABCDEFF00AAA800 /* SwiftProtobuf */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -107,6 +121,13 @@
 		ACDEF2232F7777AA00BEEF01 /* UploadCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadCore.swift; sourceTree = "<group>"; };
 		ACE49DE02D0AAD970003EE5E /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		ACF0E0012F77700100AAA111 /* HRVEventBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HRVEventBridge.swift; sourceTree = "<group>"; };
+		35568ACAC57A543B819D251A /* TreadmillView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillView.swift; sourceTree = "<group>"; };
+		E2842F717EDA5C1921BA196A /* TreadmillCharts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillCharts.swift; sourceTree = "<group>"; };
+		DE61AAA7E9180164FE05E3D6 /* TreadmillTelemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillTelemetry.swift; sourceTree = "<group>"; };
+		C4E203419E1258385BC98DE6 /* TreadmillState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillState.swift; sourceTree = "<group>"; };
+		A6521B6EA5B3D266E4E0D35E /* TreadmillSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillSession.swift; sourceTree = "<group>"; };
+		5D4F551ED1693C2DE22371F2 /* TreadmillHealthWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillHealthWriter.swift; sourceTree = "<group>"; };
+		8012CF418FC800B1B3F6A66C /* TreadmillBluetooth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillBluetooth.swift; sourceTree = "<group>"; };
 		ACF1A0003ABCDEFF00AAA100 /* ContinuousRecordingAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContinuousRecordingAttributes.swift; sourceTree = "<group>"; };
 		ACF1A00E3ABCDEFF00AAA100 /* fitness_exporterLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = fitness_exporterLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		ACF1A00F3ABCDEFF00AAA100 /* fitness_exporterLiveActivityBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = fitness_exporterLiveActivityBundle.swift; sourceTree = "<group>"; };
@@ -115,10 +136,17 @@
 		ACF2B0013ABCDEFF00AAA200 /* RecordingReliability.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingReliability.swift; sourceTree = "<group>"; };
 		ACF2C0013ABCDEFF00AAA300 /* fitness_exporterTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = fitness_exporterTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		ACF2C0023ABCDEFF00AAA300 /* SensorBagCompatibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensorBagCompatibilityTests.swift; sourceTree = "<group>"; };
+		63A06427A9ED6885CDC261AF /* TreadmillStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillStateTests.swift; sourceTree = "<group>"; };
+		8B8945145BFD1D26C25ADD34 /* TreadmillHealthWriterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillHealthWriterTests.swift; sourceTree = "<group>"; };
+		D158DE9C0609F855D0E26B9B /* TreadmillBluetoothTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillBluetoothTests.swift; sourceTree = "<group>"; };
 		ACF2D0013ABCDEFF00AAA400 /* UploadCompletionIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadCompletionIndex.swift; sourceTree = "<group>"; };
 		ACF2E0013ABCDEFF00AAA500 /* SensorBagBackfillIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensorBagBackfillIndex.swift; sourceTree = "<group>"; };
 		ACF2F0013ABCDEFF00AAA600 /* ImmediateUploadQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImmediateUploadQueue.swift; sourceTree = "<group>"; };
 		ACF300013ABCDEFF00AAA700 /* BackgroundFileUpload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundFileUpload.swift; sourceTree = "<group>"; };
+		ACF310003ABCDEFF00AAA800 /* TreadmillRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillRecorder.swift; sourceTree = "<group>"; };
+		ACF310013ABCDEFF00AAA800 /* Treadmill.pb.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Treadmill.pb.swift; sourceTree = "<group>"; };
+		ACF310023ABCDEFF00AAA800 /* TreadmillRecorderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillRecorderTests.swift; sourceTree = "<group>"; };
+		ACF310033ABCDEFF00AAA800 /* Treadmill.proto */ = {isa = PBXFileReference; lastKnownFileType = text; path = Treadmill.proto; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -126,6 +154,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				ACF310103ABCDEFF00AAA800 /* SwiftProtobuf in Frameworks */,
 				ACC37A962E2616F400832ACF /* PolarBleSdk in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -170,44 +199,21 @@
 		AC6C784B2BAF905500E4A6C3 /* fitness_exporter */ = {
 			isa = PBXGroup;
 			children = (
-				ACF300013ABCDEFF00AAA700 /* BackgroundFileUpload.swift */,
-				ACF2F0013ABCDEFF00AAA600 /* ImmediateUploadQueue.swift */,
-				ACF2E0013ABCDEFF00AAA500 /* SensorBagBackfillIndex.swift */,
-				ACF2D0013ABCDEFF00AAA400 /* UploadCompletionIndex.swift */,
-				ACF2B0013ABCDEFF00AAA200 /* RecordingReliability.swift */,
-				ACDEF2232F7777AA00BEEF01 /* UploadCore.swift */,
-				AC61D3682E558D5800BB53A3 /* UploadView.swift */,
-				ACF0E0012F77700100AAA111 /* HRVEventBridge.swift */,
-				ACC37AA32E48577F00832ACF /* ContinuousRecorder.swift */,
-				ACC37AA12E48575D00832ACF /* SensorBagPersistence.swift */,
-				ACC37A9F2E35EEA000832ACF /* SensorTypes.swift */,
-				ACC37A9B2E35D9BC00832ACF /* SensorBagRecorder.swift */,
-				ACC37A9C2E35D9BC00832ACF /* HRVMetrics.swift */,
-				ACC37A992E328E4E00832ACF /* BluetoothUUID.swift */,
-				ACC37A922E1CE33700832ACF /* HRVOrthostatic.swift */,
-				ACC37A972E2F662B00832ACF /* BluetoothBackends.swift */,
-				AC5DEEDF2E17A55D006CE2FB /* BluetoothManager.swift */,
-				AC5DEEE02E17A55D006CE2FB /* HRVView.swift */,
-				ACD4F3602F12345600A1B2C3 /* RRIntervalGraph.swift */,
-				ACC4F3482D2740B60059ADA2 /* Constants.swift */,
-				ACC4F3462D271D010059ADA2 /* ServerAPI.swift */,
-				ACC4F3442D211D230059ADA2 /* IncrementalExporter.swift */,
-				ACC4F3422D1FC4F00059ADA2 /* SettingsView.swift */,
+				7F66B202546583D3C910AB5E /* App */,
+				CBD11300F0E71BC243FF21FF /* Bluetooth */,
+				3896695DB4117DB5BBAC2A7F /* HRV */,
+				C265BC6246C86256A40B2065 /* Recording */,
+				96C7D59B518EB9FC6E1E6445 /* HealthExport */,
+				34811407E9A346C8624B9F63 /* Upload */,
+				EA93FB2426CC7DFDE28BE247 /* Treadmill */,
 				ACC4F3402D1FBCE80059ADA2 /* client_cert.p12 */,
 				ACC4F33C2D1FBCCC0059ADA2 /* server_cert.der */,
-				ACC4F33A2D193E550059ADA2 /* LogView.swift */,
-				ACC4F3382D19359E0059ADA2 /* CustomLogger.swift */,
-				ACE49DE02D0AAD970003EE5E /* AppDelegate.swift */,
 				AC6C785F2BAF98EB00E4A6C3 /* fitness-exporter-Info.plist */,
 				ACFA10023ABCDEFF00100002 /* fitness-exporter-Artem-Info.plist */,
 				AC6C785C2BAF94EE00E4A6C3 /* fitness_exporter.entitlements */,
 				ACFA10013ABCDEFF00100001 /* fitness_exporter.artem.entitlements */,
-				AC6C784C2BAF905500E4A6C3 /* fitness_exporterApp.swift */,
-				AC6C784E2BAF905500E4A6C3 /* ExportView.swift */,
 				AC6C78502BAF905700E4A6C3 /* Assets.xcassets */,
 				AC6C78522BAF905700E4A6C3 /* Preview Content */,
-				AC6C785A2BAF949000E4A6C3 /* HealthDataExporter.swift */,
-				ACF1A0003ABCDEFF00AAA100 /* ContinuousRecordingAttributes.swift */,
 			);
 			path = fitness_exporter;
 			sourceTree = "<group>";
@@ -233,9 +239,110 @@
 		ACF2C00B3ABCDEFF00AAA300 /* fitness_exporterTests */ = {
 			isa = PBXGroup;
 			children = (
+				043D06756E828010AAB0D1EF /* Treadmill */,
 				ACF2C0023ABCDEFF00AAA300 /* SensorBagCompatibilityTests.swift */,
 			);
 			path = fitness_exporterTests;
+			sourceTree = "<group>";
+		};
+		7F66B202546583D3C910AB5E /* App */ = {
+			isa = PBXGroup;
+			children = (
+				ACE49DE02D0AAD970003EE5E /* AppDelegate.swift */,
+				AC6C784C2BAF905500E4A6C3 /* fitness_exporterApp.swift */,
+				ACC4F3482D2740B60059ADA2 /* Constants.swift */,
+				ACC4F3422D1FC4F00059ADA2 /* SettingsView.swift */,
+				ACC4F33A2D193E550059ADA2 /* LogView.swift */,
+				ACC4F3382D19359E0059ADA2 /* CustomLogger.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		CBD11300F0E71BC243FF21FF /* Bluetooth */ = {
+			isa = PBXGroup;
+			children = (
+				ACC37A972E2F662B00832ACF /* BluetoothBackends.swift */,
+				AC5DEEDF2E17A55D006CE2FB /* BluetoothManager.swift */,
+				ACC37A992E328E4E00832ACF /* BluetoothUUID.swift */,
+				ACC37A9F2E35EEA000832ACF /* SensorTypes.swift */,
+			);
+			path = Bluetooth;
+			sourceTree = "<group>";
+		};
+		3896695DB4117DB5BBAC2A7F /* HRV */ = {
+			isa = PBXGroup;
+			children = (
+				ACF0E0012F77700100AAA111 /* HRVEventBridge.swift */,
+				ACC37A9C2E35D9BC00832ACF /* HRVMetrics.swift */,
+				ACC37A922E1CE33700832ACF /* HRVOrthostatic.swift */,
+				AC5DEEE02E17A55D006CE2FB /* HRVView.swift */,
+				ACD4F3602F12345600A1B2C3 /* RRIntervalGraph.swift */,
+			);
+			path = HRV;
+			sourceTree = "<group>";
+		};
+		C265BC6246C86256A40B2065 /* Recording */ = {
+			isa = PBXGroup;
+			children = (
+				ACC37AA32E48577F00832ACF /* ContinuousRecorder.swift */,
+				ACF1A0003ABCDEFF00AAA100 /* ContinuousRecordingAttributes.swift */,
+				ACF2B0013ABCDEFF00AAA200 /* RecordingReliability.swift */,
+				ACC37AA12E48575D00832ACF /* SensorBagPersistence.swift */,
+				ACF2E0013ABCDEFF00AAA500 /* SensorBagBackfillIndex.swift */,
+				ACC37A9B2E35D9BC00832ACF /* SensorBagRecorder.swift */,
+			);
+			path = Recording;
+			sourceTree = "<group>";
+		};
+		96C7D59B518EB9FC6E1E6445 /* HealthExport */ = {
+			isa = PBXGroup;
+			children = (
+				AC6C785A2BAF949000E4A6C3 /* HealthDataExporter.swift */,
+				ACC4F3442D211D230059ADA2 /* IncrementalExporter.swift */,
+				AC6C784E2BAF905500E4A6C3 /* ExportView.swift */,
+			);
+			path = HealthExport;
+			sourceTree = "<group>";
+		};
+		34811407E9A346C8624B9F63 /* Upload */ = {
+			isa = PBXGroup;
+			children = (
+				ACF300013ABCDEFF00AAA700 /* BackgroundFileUpload.swift */,
+				ACF2F0013ABCDEFF00AAA600 /* ImmediateUploadQueue.swift */,
+				ACC4F3462D271D010059ADA2 /* ServerAPI.swift */,
+				ACF2D0013ABCDEFF00AAA400 /* UploadCompletionIndex.swift */,
+				ACDEF2232F7777AA00BEEF01 /* UploadCore.swift */,
+				AC61D3682E558D5800BB53A3 /* UploadView.swift */,
+			);
+			path = Upload;
+			sourceTree = "<group>";
+		};
+		EA93FB2426CC7DFDE28BE247 /* Treadmill */ = {
+			isa = PBXGroup;
+			children = (
+				ACF310013ABCDEFF00AAA800 /* Treadmill.pb.swift */,
+				ACF310033ABCDEFF00AAA800 /* Treadmill.proto */,
+				8012CF418FC800B1B3F6A66C /* TreadmillBluetooth.swift */,
+				E2842F717EDA5C1921BA196A /* TreadmillCharts.swift */,
+				5D4F551ED1693C2DE22371F2 /* TreadmillHealthWriter.swift */,
+				ACF310003ABCDEFF00AAA800 /* TreadmillRecorder.swift */,
+				A6521B6EA5B3D266E4E0D35E /* TreadmillSession.swift */,
+				C4E203419E1258385BC98DE6 /* TreadmillState.swift */,
+				DE61AAA7E9180164FE05E3D6 /* TreadmillTelemetry.swift */,
+				35568ACAC57A543B819D251A /* TreadmillView.swift */,
+			);
+			path = Treadmill;
+			sourceTree = "<group>";
+		};
+		043D06756E828010AAB0D1EF /* Treadmill */ = {
+			isa = PBXGroup;
+			children = (
+				D158DE9C0609F855D0E26B9B /* TreadmillBluetoothTests.swift */,
+				8B8945145BFD1D26C25ADD34 /* TreadmillHealthWriterTests.swift */,
+				ACF310023ABCDEFF00AAA800 /* TreadmillRecorderTests.swift */,
+				63A06427A9ED6885CDC261AF /* TreadmillStateTests.swift */,
+			);
+			path = Treadmill;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -322,6 +429,7 @@
 			);
 			mainGroup = AC6C78402BAF905500E4A6C3;
 			packageReferences = (
+				ACF310123ABCDEFF00AAA800 /* XCRemoteSwiftPackageReference "swift-protobuf" */,
 				ACC37A942E2616F400832ACF /* XCRemoteSwiftPackageReference "polar-ble-sdk" */,
 			);
 			productRefGroup = AC6C784A2BAF905500E4A6C3 /* Products */;
@@ -361,6 +469,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				ACF310003ABCDEFF00AAA801 /* TreadmillRecorder.swift in Sources */,
+				ACF310013ABCDEFF00AAA801 /* Treadmill.pb.swift in Sources */,
 				ACF300023ABCDEFF00AAA700 /* BackgroundFileUpload.swift in Sources */,
 				ACF2F0023ABCDEFF00AAA600 /* ImmediateUploadQueue.swift in Sources */,
 				ACF2E0023ABCDEFF00AAA500 /* SensorBagBackfillIndex.swift in Sources */,
@@ -369,6 +479,13 @@
 				ACDEF2242F7777AA00BEEF01 /* UploadCore.swift in Sources */,
 				ACF1A0013ABCDEFF00AAA100 /* ContinuousRecordingAttributes.swift in Sources */,
 				ACF0E0022F77700100AAA111 /* HRVEventBridge.swift in Sources */,
+				C4F48A8DB6749C054B1AA6D1 /* TreadmillView.swift in Sources */,
+				50317949A1890FA5C80A5BBD /* TreadmillCharts.swift in Sources */,
+				AB51C1F3584BFB155EED7267 /* TreadmillTelemetry.swift in Sources */,
+				F17DE1B79E7098D8131CC67A /* TreadmillState.swift in Sources */,
+				D137B2A72F5F07C06EC2A267 /* TreadmillSession.swift in Sources */,
+				5BFAB1B3930CEEBD5CD1321C /* TreadmillHealthWriter.swift in Sources */,
+				A2AD655302607B049CAF48D8 /* TreadmillBluetooth.swift in Sources */,
 				AC5DEEE12E17A55D006CE2FB /* HRVView.swift in Sources */,
 				AC61D3692E558D5800BB53A3 /* UploadView.swift in Sources */,
 				AC5DEEE22E17A55D006CE2FB /* BluetoothManager.swift in Sources */,
@@ -408,7 +525,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				ACF310023ABCDEFF00AAA801 /* TreadmillRecorderTests.swift in Sources */,
 				ACF2C0033ABCDEFF00AAA300 /* SensorBagCompatibilityTests.swift in Sources */,
+				88C8A26729F59BEBCBC6EAEE /* TreadmillStateTests.swift in Sources */,
+				DAF3BA470DC6BC3821D62A6D /* TreadmillHealthWriterTests.swift in Sources */,
+				EF745AA1F2D88E4E6DDC95A2 /* TreadmillBluetoothTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -685,10 +806,10 @@
 				INFOPLIST_FILE = "fitness-exporter-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "HK Export";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
-				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "This app connects to Polar H10 to measure heart rate variability.";
+				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Connect to your heart rate sensor and control and record your treadmill walks.";
 				INFOPLIST_KEY_NSHealthClinicalHealthRecordsShareUsageDescription = "This app uses your clinical health records to provide personalized health insights and recommendations.";
-				INFOPLIST_KEY_NSHealthShareUsageDescription = "We use HealthKit data to provide insights in the app.";
-				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "We use HealthKit data to provide insights in the app.";
+				INFOPLIST_KEY_NSHealthShareUsageDescription = "Read workouts and health measurements for export and to avoid duplicate recordings.";
+				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Save indoor walks, distance, steps, effort and heart sensor measurements to Apple Health.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Location is recorded with HRV sessions.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -731,10 +852,10 @@
 				INFOPLIST_FILE = "fitness-exporter-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "HK Export";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
-				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "This app connects to Polar H10 to measure heart rate variability.";
+				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Connect to your heart rate sensor and control and record your treadmill walks.";
 				INFOPLIST_KEY_NSHealthClinicalHealthRecordsShareUsageDescription = "This app uses your clinical health records to provide personalized health insights and recommendations.";
-				INFOPLIST_KEY_NSHealthShareUsageDescription = "We use HealthKit data to provide insights in the app.";
-				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "We use HealthKit data to provide insights in the app.";
+				INFOPLIST_KEY_NSHealthShareUsageDescription = "Read workouts and health measurements for export and to avoid duplicate recordings.";
+				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Save indoor walks, distance, steps, effort and heart sensor measurements to Apple Health.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Location is recorded with HRV sessions.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -777,9 +898,9 @@
 				INFOPLIST_FILE = "fitness-exporter-Artem-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "HK Export";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
-				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "This app connects to Polar H10 to measure heart rate variability.";
-				INFOPLIST_KEY_NSHealthShareUsageDescription = "We use HealthKit data to provide insights in the app.";
-				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "We use HealthKit data to provide insights in the app.";
+				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Connect to your heart rate sensor and control and record your treadmill walks.";
+				INFOPLIST_KEY_NSHealthShareUsageDescription = "Read workouts and health measurements for export and to avoid duplicate recordings.";
+				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Save indoor walks, distance, steps, effort and heart sensor measurements to Apple Health.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Location is recorded with HRV sessions.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -822,9 +943,9 @@
 				INFOPLIST_FILE = "fitness-exporter-Artem-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "HK Export";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
-				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "This app connects to Polar H10 to measure heart rate variability.";
-				INFOPLIST_KEY_NSHealthShareUsageDescription = "We use HealthKit data to provide insights in the app.";
-				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "We use HealthKit data to provide insights in the app.";
+				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Connect to your heart rate sensor and control and record your treadmill walks.";
+				INFOPLIST_KEY_NSHealthShareUsageDescription = "Read workouts and health measurements for export and to avoid duplicate recordings.";
+				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Save indoor walks, distance, steps, effort and heart sensor measurements to Apple Health.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Location is recorded with HRV sessions.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -1084,6 +1205,14 @@
 				minimumVersion = 6.4.0;
 			};
 		};
+		ACF310123ABCDEFF00AAA800 /* XCRemoteSwiftPackageReference "swift-protobuf" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-protobuf.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.30.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -1091,6 +1220,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = ACC37A942E2616F400832ACF /* XCRemoteSwiftPackageReference "polar-ble-sdk" */;
 			productName = PolarBleSdk;
+		};
+		ACF310113ABCDEFF00AAA800 /* SwiftProtobuf */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = ACF310123ABCDEFF00AAA800 /* XCRemoteSwiftPackageReference "swift-protobuf" */;
+			productName = SwiftProtobuf;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

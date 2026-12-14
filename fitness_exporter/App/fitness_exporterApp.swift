@@ -45,38 +45,15 @@ struct ContentView: View {
     @StateObject private var hrvSession = HRVSessionOwner()
 
     private enum Tab: Hashable {
-        case export, upload, logs, settings, hrv
+        case treadmill, hrv, upload, export, settings
     }
-    @State private var selection: Tab = .export
+    @State private var selection: Tab = .treadmill
 
     var body: some View {
         TabView(selection: $selection) {
-            DateRangeExporterView(isProcessing: $isProcessing)
-                .tabItem {
-                    Label("Export", systemImage: "house")
-                }
-                .tag(Tab.export)
-
-            UploadView()
-                .tabItem {
-                    Label("Upload", systemImage: "tray.and.arrow.up")
-                }
-                .tag(Tab.upload)
-
-            LogView()
-                .tabItem {
-                    Label("Logs", systemImage: "list.bullet.rectangle")
-                }
-                .tag(Tab.logs)
-
-            SettingsView(
-                isRecordingActive: activeRecording != nil,
-                isAppProcessing: isProcessing
-            )
-                .tabItem {
-                    Label("Settings", systemImage: "gear")
-                }
-                .tag(Tab.settings)
+            TreadmillView(manager: hrvSession.manager)
+                .tabItem { Label("Treadmill", systemImage: "figure.walk") }
+                .tag(Tab.treadmill)
 
             HRVView(
                 isProcessing: $isProcessing,
@@ -89,6 +66,27 @@ struct ContentView: View {
                     Label("HRV", systemImage: "waveform.path.ecg")
                 }
                 .tag(Tab.hrv)
+
+            UploadView()
+                .tabItem {
+                    Label("Upload", systemImage: "tray.and.arrow.up")
+                }
+                .tag(Tab.upload)
+
+            DateRangeExporterView(isProcessing: $isProcessing)
+                .tabItem {
+                    Label("Export", systemImage: "house")
+                }
+                .tag(Tab.export)
+
+            SettingsView(
+                isRecordingActive: activeRecording != nil,
+                isAppProcessing: isProcessing
+            )
+                .tabItem {
+                    Label("Settings", systemImage: "gear")
+                }
+                .tag(Tab.settings)
         }
     }
 }

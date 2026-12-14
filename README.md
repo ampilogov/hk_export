@@ -1,6 +1,20 @@
 # Fitness Exporter
 
-An iOS app for recording Polar H10 heart-rate, RR-interval, ECG, and accelerometer data, running orthostatic HRV tests, and exporting collected health data.
+Fitness Exporter is an iOS app for recording sensor data, running orthostatic HRV tests, controlling treadmill workouts and exporting health data.
+
+## Modules
+
+Each overview matches a folder in [fitness_exporter/](fitness_exporter/).
+
+| Module | What it covers |
+| --- | --- |
+| [App](docs/App.md) | App launch, settings and logs |
+| [Bluetooth](docs/Bluetooth.md) | Heart-rate sensor connections |
+| [HRV](docs/HRV.md) | Heart rate variability |
+| [Recording](docs/Recording.md) | SensorBag recording |
+| [HealthExport](docs/HealthExport.md) | HealthKit export |
+| [Treadmill](docs/Treadmill.md) | Treadmill workouts |
+| [Upload](docs/Upload.md) | File uploads |
 
 ## Build variants
 

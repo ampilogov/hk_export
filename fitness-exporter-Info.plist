@@ -5,7 +5,7 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>We use HealthKit data to provide insights in the app.</string>
+	<string>Save indoor walks, distance, steps, effort and heart sensor measurements to Apple Health.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIBackgroundModes</key>
@@ -41,6 +41,6 @@
 		<string>HKClinicalTypeIdentifierCoverageRecord</string>
 	</array>
 	<key>NSHealthShareUsageDescription</key>
-	<string>We use HealthKit data to provide insights in the app.</string>
+	<string>Read workouts and health measurements for export and to avoid duplicate recordings.</string>
 </dict>
 </plist>

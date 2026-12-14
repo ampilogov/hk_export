@@ -32,6 +32,11 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            Section {
+                NavigationLink("Logs") { LogView() }
+                TreadmillSettings()
+            }
+
             Section(header: Text("Server")) {
                 TextField("server", text: $server)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
@@ -335,5 +340,19 @@ struct SettingsView: View {
         return "Background refresh cursors: ["
             + (minDate == nil ? "nil" : formatter.string(from: minDate!)) + ".."
             + (maxDate == nil ? "nil" : formatter.string(from: maxDate!)) + "]"
+    }
+}
+
+private struct TreadmillSettings: View {
+    @ObservedObject private var link = TreadmillSession.shared.bluetooth
+    @State private var confirm = false
+
+    var body: some View {
+        if link.paired {
+            Button("Forget TM12GY", role: .destructive) { confirm = true }
+                .confirmationDialog("Forget this treadmill?", isPresented: $confirm) {
+                    Button("Forget treadmill", role: .destructive, action: link.forget)
+                }
+        }
     }
 }

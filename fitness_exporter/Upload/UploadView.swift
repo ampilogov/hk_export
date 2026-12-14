@@ -5,12 +5,13 @@ import UniformTypeIdentifiers
 
 struct UploadView: View {
     @StateObject private var store = UploadDirectoriesStore()
+    @State private var confirmReset = false
     @State private var showingImporter = false
     @State private var bulkUploadTrigger = 0
 
     var body: some View {
         List {
-            Section(header: Text("Actions")) {
+            Section {
                 Button(action: { showingImporter = true }) {
                     Label("Add Directory", systemImage: "folder.badge.plus")
                 }
@@ -19,23 +20,43 @@ struct UploadView: View {
                         Label("Upload All", systemImage: "arrow.up.circle")
                     }
                 }
+            } header: {
+                Text("Actions")
+            } footer: {
+                Text("Every visible file directly inside a listed folder is eligible for upload. Subfolders are skipped.")
             }
+            .disabled(store.loadError != nil)
 
-            if store.dirs.isEmpty {
+            if let error = store.loadError {
+                Section {
+                    Text(error).foregroundStyle(.red)
+                    Button("Retry", action: store.reload)
+                    Button("Reset folder list", role: .destructive) { confirmReset = true }
+                }
+            } else if store.dirs.isEmpty {
                 Section(header: Text("Directories")) {
                     Text("No directories added yet").foregroundColor(.secondary)
                 }
             } else {
                 ForEach(store.dirs) { dir in
                     Section(header: Text(dir.name)) {
-                        UploadDirectorySection(dir: dir, trigger: bulkUploadTrigger, onRemove: {
-                            store.remove(dir)
-                        })
+                        UploadDirectorySection(
+                            dir: dir,
+                            trigger: bulkUploadTrigger,
+                            onRemove: { store.remove(dir) }
+                        )
                     }
                 }
             }
         }
         .navigationTitle("Upload")
+        .onAppear(perform: store.reload)
+        .alert("Reset upload folders?", isPresented: $confirmReset) {
+            Button("Reset", role: .destructive, action: store.resetUnreadableList)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Choose your folders again after resetting. Your files and upload history will stay on this device.")
+        }
         .fileImporter(
             isPresented: $showingImporter,
             allowedContentTypes: [.folder],
@@ -133,7 +154,7 @@ private struct UploadDirectorySection: View {
             Button("Remove", role: .destructive) { onRemove() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This only removes the directory from the list. Files are not deleted.")
+            Text("Files stay on your device. Uploads already in progress may finish.")
         }
         .alert("Reset upload history?", isPresented: $confirmRemoveDone) {
             Button("Reset", role: .destructive) { resetUploadHistory() }

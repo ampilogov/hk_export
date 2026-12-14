@@ -1,0 +1,62 @@
+// Regenerate in this directory with protoc --swift_out=. Treadmill.proto
+// using protoc-gen-swift 1.30.0. Preserve field numbers across revisions.
+syntax = "proto3";
+package fitness.treadmill.v1;
+option swift_prefix = "TM";
+
+// Each .pb.gz file decompresses to exactly one Recording. Parse as a normal
+// protobuf message. Event order is acquisition order, including duplicates.
+// The app closes files at workout or link boundaries. Several files can share
+// a workout ID. A file can also include idle events without a workout.
+message Recording {
+  uint32 version = 1;       // 1 for this schema
+  string recording_id = 2;  // UUID matching the file name
+  repeated Event events = 3;
+  Device device = 4; // Optional for old files. Captured in the journal, never looked up at upload.
+}
+
+message Device {
+  string peripheral_uuid = 1; // Core Bluetooth identity scoped to the recording host.
+  string name = 2; // Peripheral name or the confirmed TM12GY pairing name.
+  // UTF-8 Device Information (180A) fields when provided. Original bytes stay in events.
+  optional string manufacturer = 3;
+  optional string model = 4;
+  optional string serial = 5;
+  optional string firmware = 6;
+  optional string hardware = 7;
+  optional string software = 8;
+}
+
+// Raw observations only. No interpolation, counter repair, or inferred metrics.
+// Events from different OS boots must not be ordered by monotonic time alone.
+message Event {
+  int64 unix_microseconds = 1; // Wall clock at the callback, UTC, can jump.
+  uint64 monotonic_nanoseconds = 2; // Elapsed since boot, including sleep.
+  // Open vocabulary. Preserve unfamiliar kinds. Initial values:
+  // connected (peripheral UUID in detail), disconnected (reason in detail),
+  // discoveryError, read, readError, subscribe, subscription (result in detail),
+  // received (read response, notification, or indication), write (submitted
+  // to CoreBluetooth), writeResult (transport result only), action (below),
+  // workoutStarted, workoutFinished, workoutRecovered, workoutClosedOffline.
+  string kind = 3;
+  optional string workout_id = 4; // App workout UUID when known.
+  optional string service = 5; // CoreBluetooth UUID text (short or full).
+  optional string characteristic = 6; // Scoped to service.
+  optional bytes data = 7; // Exact received or sent bytes, including empty values.
+  optional string detail = 8; // Device details, result or error as observed.
+
+  enum Motion {
+    UNSPECIFIED = 0;
+    START_OR_RESUME = 1;
+    PAUSE = 2;
+    STOP = 3;
+  }
+  // Present only on kind = "action". Captured before validation or queuing.
+  // A request does not imply a corresponding BLE write or physical motion.
+  oneof action {
+    Motion motion = 9;
+    double speed_kmh = 10; // Requested speed before FTMS encoding.
+    double incline_percent = 11; // 15 means 15 percent.
+    int32 effort = 12; // User-entered rating, 1 to 10.
+  }
+}

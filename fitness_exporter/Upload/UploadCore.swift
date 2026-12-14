@@ -681,15 +681,12 @@ enum UploadHelper {
             if shouldCancel() { throw UploadCoreError.cancelled }
             let contents = try fm.contentsOfDirectory(
                 at: base,
-                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                includingPropertiesForKeys: [.isRegularFileKey],
                 options: [.skipsHiddenFiles]
             )
             let filesOnly = try contents.filter { url in
                 if shouldCancel() { throw UploadCoreError.cancelled }
-                let values = try url.resourceValues(
-                    forKeys: [.isRegularFileKey, .isDirectoryKey])
-                return (values.isRegularFile ?? false)
-                    && url.lastPathComponent != ".DS_Store"
+                return try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
             }
             return filesOnly.sorted {
                 $0.lastPathComponent < $1.lastPathComponent
@@ -1333,22 +1330,51 @@ struct UploadDirectory: Identifiable, Codable, Equatable {
     }
 }
 
+extension Array where Element == UploadDirectory {
+    func directory(at url: URL) -> UploadDirectory? {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return first {
+            UploadHelper.resolveURL(from: $0.bookmark)?.standardizedFileURL.resolvingSymlinksInPath().path == path
+        }
+    }
+}
+
 final class UploadDirectoriesStore: ObservableObject {
-    @Published var dirs: [UploadDirectory] = [] {
-        didSet { persist() }
-    }
-
     private static let defaultsKey = "UploadDirectories"
+    private let defaults: UserDefaults
+    @Published private(set) var dirs: [UploadDirectory] = []
+    @Published private(set) var loadError: String?
 
-    init() {
-        load()
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        reload()
     }
 
-    static func loadPersisted(
-        defaults: UserDefaults = .standard
-    ) throws -> [UploadDirectory] {
-        guard let data = defaults.data(forKey: defaultsKey) else { return [] }
-        return try JSONDecoder().decode([UploadDirectory].self, from: data)
+    static func loadPersisted(defaults: UserDefaults = .standard) throws -> [UploadDirectory] {
+        guard let value = defaults.object(forKey: defaultsKey) else { return [] }
+        guard let data = value as? Data else { throw CocoaError(.fileReadCorruptFile) }
+        let folders = try JSONDecoder().decode([UploadDirectory].self, from: data)
+        guard Set(folders.map(\.id)).count == folders.count else { throw CocoaError(.fileReadCorruptFile) }
+        return folders
+    }
+
+    func reload() {
+        do {
+            dirs = try Self.loadPersisted(defaults: defaults)
+            loadError = nil
+        } catch {
+            dirs = []
+            loadError = "Couldn’t read upload folders. Retry or reset the list to select folders again."
+            CustomLogger.log("[Upload] Cannot read selected folders: \(error)")
+        }
+    }
+
+    func resetUnreadableList() {
+        guard loadError != nil else { return }
+        if (try? Self.loadPersisted(defaults: defaults)) == nil {
+            defaults.removeObject(forKey: Self.defaultsKey)
+        }
+        reload()
     }
 
     func add(url: URL) {
@@ -1363,9 +1389,8 @@ final class UploadDirectoriesStore: ObservableObject {
             let name = (try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName)
                 ?? url.lastPathComponent
             let entry = UploadDirectory(id: UUID(), name: name, bookmark: bookmark)
-            if !dirs.contains(where: { $0.bookmark == entry.bookmark }) {
-                dirs.append(entry)
-                ImmediateUploadService.shared.resume()
+            if dirs.directory(at: url) == nil {
+                try save(dirs + [entry])
             }
         } catch {
             CustomLogger.log("[Upload] Failed to create bookmark: \(error)")
@@ -1373,26 +1398,25 @@ final class UploadDirectoriesStore: ObservableObject {
     }
 
     func remove(_ dir: UploadDirectory) {
-        dirs.removeAll { $0.id == dir.id }
-        UploadSummaryCache.remove(directoryID: dir.id)
-        UploadInventoryRefreshCoordinator.shared.remove(directoryID: dir.id)
-    }
-
-    private func persist() {
+        guard dirs.contains(dir) else { return }
         do {
-            let data = try JSONEncoder().encode(dirs)
-            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+            try save(dirs.filter { $0.id != dir.id })
+            UploadSummaryCache.remove(directoryID: dir.id)
+            UploadInventoryRefreshCoordinator.shared.remove(directoryID: dir.id)
         } catch {
-            CustomLogger.log("[Upload] Persist failed: \(error)")
+            CustomLogger.log("[Upload] Cannot remove folder: \(error)")
         }
     }
 
-    private func load() {
-        do {
-            dirs = try Self.loadPersisted()
-        } catch {
-            CustomLogger.log("[Upload] Load failed: \(error)")
+    private func save(_ updated: [UploadDirectory]) throws {
+        // A picker may still be open when preferences become unreadable.
+        guard loadError == nil, (try? Self.loadPersisted(defaults: defaults)) == dirs else {
+            reload()
+            throw CocoaError(.fileReadCorruptFile)
         }
+        defaults.set(try JSONEncoder().encode(updated), forKey: Self.defaultsKey)
+        dirs = updated
+        ImmediateUploadService.shared.resume()
     }
 }
 
@@ -1499,9 +1523,7 @@ extension DirectoryUploader {
         do {
             dirs = try UploadDirectoriesStore.loadPersisted()
         } catch {
-            return completion(
-                "Failed to load upload directories: \(error.localizedDescription)"
-            )
+            return completion("Failed to load upload directories: \(error.localizedDescription)")
         }
         guard !dirs.isEmpty else { return completion(nil) }
         uploadAllDirectories(

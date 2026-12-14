@@ -73,6 +73,7 @@ final class ContinuousRecorder: ObservableObject {
 
     private struct PersistedBatch {
         let fileURL: URL
+        let queued: Bool
         let immediateUploadQueueError: String?
     }
 
@@ -697,9 +698,10 @@ final class ContinuousRecorder: ObservableObject {
                     batch.bag,
                     subdir: "continuous"
                 )
+                var queued = false
                 let queueError: String?
                 do {
-                    try ImmediateUploadService.shared.enqueue(fileURL: fileURL)
+                    queued = try ImmediateUploadService.shared.enqueueIfSelected(fileURL: fileURL)
                     queueError = nil
                 } catch {
                     // The source file is already durable. Do not turn a
@@ -709,6 +711,7 @@ final class ContinuousRecorder: ObservableObject {
                 result = .success(
                     PersistedBatch(
                         fileURL: fileURL,
+                        queued: queued,
                         immediateUploadQueueError: queueError
                     )
                 )
@@ -744,7 +747,7 @@ final class ContinuousRecorder: ObservableObject {
             CustomLogger.log(
                 "[Continuous][File] session=\(batch.recordingID.uuidString) "
                     + "name=\(fileURL.lastPathComponent) bytes=\(fileSize) "
-                    + "upload_queued=\(persisted.immediateUploadQueueError == nil)"
+                    + "upload_queued=\(persisted.queued)"
             )
             if let queueError = persisted.immediateUploadQueueError {
                 notify(
@@ -756,7 +759,7 @@ final class ContinuousRecorder: ObservableObject {
                     "The recording file was saved, but its upload could not be queued: "
                         + queueError
                 )
-            } else {
+            } else if persisted.queued {
                 ImmediateUploadService.shared.resume { [weak self] error in
                     guard let error else { return }
                     self?.showImmediateUploadError(

@@ -36,7 +36,7 @@ enum ImmediateUploadQueueError: Error, LocalizedError {
 }
 
 /// Small local durability journal for finalized recording files. It contains
-/// metadata only; source bytes remain in the existing SensorBag files.
+/// metadata only. Source bytes remain in the finalized recording files.
 final class ImmediateUploadQueue {
     static let databaseFileName = "immediate-upload-queue.sqlite3"
     private static let operationLock = NSLock()
@@ -202,6 +202,19 @@ final class ImmediateUploadQueue {
             throw ImmediateUploadQueueError.missingRecord(relativePath)
         }
         return pending
+    }
+
+    // Discard only queue metadata. Re-selecting a folder makes its files
+    // available to the normal inventory scan again.
+    func nextSelected(in folders: [UploadDirectory]) throws -> (PendingImmediateUpload, URL, UploadDirectory)? {
+        while let pending = try nextDue() {
+            let url = try fileURL(for: pending)
+            if let folder = folders.directory(at: url.deletingLastPathComponent()) {
+                return (pending, url, folder)
+            }
+            try remove(relativePath: pending.relativePath)
+        }
+        return nil
     }
 
     func nextDue(at now: Date = Date()) throws -> PendingImmediateUpload? {
@@ -625,10 +638,13 @@ final class ImmediateUploadService {
     // Accessed only on workerQueue; shared cooldown survives process restarts.
     private var collectionRetryAt: Date?
 
-    func enqueue(fileURL: URL) throws {
+    func enqueueIfSelected(fileURL: URL, defaults: UserDefaults = .standard) throws -> Bool {
+        let folders = try UploadDirectoriesStore.loadPersisted(defaults: defaults)
+        guard folders.directory(at: fileURL.deletingLastPathComponent()) != nil else { return false }
         _ = try ImmediateUploadQueue.withDefault { queue in
             try queue.enqueue(fileURL: fileURL)
         }
+        return true
     }
 
     func resume(completion: ((String?) -> Void)? = nil) {
@@ -650,20 +666,12 @@ final class ImmediateUploadService {
     private func processNext() {
         let pending: PendingImmediateUpload
         let fileURL: URL
+        let directory: UploadDirectory
         do {
-            var next: PendingImmediateUpload?
-            var resolvedURL: URL?
-            try ImmediateUploadQueue.withDefault { queue in
-                next = try queue.nextDue()
-                if let next {
-                    resolvedURL = try queue.fileURL(for: next)
-                }
-            }
-            guard let next, let resolvedURL else {
-                return finish(nil)
-            }
-            pending = next
-            fileURL = resolvedURL
+            let folders = try UploadDirectoriesStore.loadPersisted()
+            let next = try ImmediateUploadQueue.withDefault { try $0.nextSelected(in: folders) }
+            guard let next else { return finish(nil) }
+            (pending, fileURL, directory) = next
         } catch {
             return finish(error.localizedDescription)
         }
@@ -684,13 +692,6 @@ final class ImmediateUploadService {
             return finish(
                 "Upload retry is scheduled after the server cooldown at \(collectionRetryAt)."
             )
-        }
-
-        let directory: UploadDirectory
-        do {
-            directory = try matchingDirectory(for: fileURL)
-        } catch {
-            return recordFailure(pending, message: error.localizedDescription)
         }
 
         let baseURL: URL
@@ -776,25 +777,6 @@ final class ImmediateUploadService {
             }
             self.resume()
         }
-    }
-
-    private func matchingDirectory(for fileURL: URL) throws -> UploadDirectory {
-        let sourceDirectory = fileURL.deletingLastPathComponent()
-            .standardizedFileURL
-            .resolvingSymlinksInPath()
-        let directories = try UploadDirectoriesStore.loadPersisted()
-        for directory in directories {
-            guard let candidate = UploadHelper.resolveURL(
-                from: directory.bookmark
-            ) else { continue }
-            if candidate.standardizedFileURL.resolvingSymlinksInPath()
-                == sourceDirectory {
-                return directory
-            }
-        }
-        throw ImmediateUploadQueueError.invalidSourcePath(
-            "no configured upload directory matches \(sourceDirectory.lastPathComponent)"
-        )
     }
 
     private func recordFailure(

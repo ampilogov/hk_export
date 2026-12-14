@@ -110,6 +110,13 @@ class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     func centralManager(
         _ central: CBCentralManager, didConnect peripheral: CBPeripheral
     ) {
+        // A late callback for a cancelled device must not install a generic
+        // backend over a newly selected sensor or a live Polar SDK stream.
+        guard peripheral === self.peripheral, connectionState.wantsConnection,
+              !(backend is PolarSDKBackend) else {
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
         peripheral.delegate = self
         deviceName = peripheral.name ?? peripheral.identifier.uuidString
         remember(peripheral: peripheral)
@@ -128,6 +135,7 @@ class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     func peripheral(
         _ peripheral: CBPeripheral, didDiscoverServices error: Error?
     ) {
+        guard peripheral === self.peripheral, backend is GenericBackend else { return }
         backend?.didDiscoverServices(peripheral: peripheral, error: error)
         guard let services = peripheral.services else { return }
         for service in services {
@@ -141,6 +149,7 @@ class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         didDiscoverCharacteristicsFor service: CBService,
         error: Error?
     ) {
+        guard peripheral === self.peripheral, backend is GenericBackend else { return }
         backend?.didDiscoverCharacteristics(peripheral: peripheral, service: service, error: error)
     }
 
@@ -149,7 +158,7 @@ class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         didDisconnectPeripheral peripheral: CBPeripheral,
         error: Error?
     ) {
-        guard peripheral == self.peripheral else {
+        guard peripheral === self.peripheral, !(backend is PolarSDKBackend) else {
             return
         }
         let generation = connectionState.generation
@@ -171,6 +180,7 @@ class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         _ peripheral: CBPeripheral,
         didUpdateValueFor characteristic: CBCharacteristic, error: Error?
     ) {
+        guard peripheral === self.peripheral, isConnected, backend is GenericBackend else { return }
         backend?.process(
             peripheral: peripheral,
             didUpdateValueFor: characteristic,
