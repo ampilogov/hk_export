@@ -34,7 +34,7 @@ struct SettingsView: View {
         Form {
             Section {
                 NavigationLink("Logs") { LogView() }
-                TreadmillSettings()
+                NavigationLink("Treadmill") { TreadmillSettings() }
             }
 
             Section(header: Text("Server")) {
@@ -343,16 +343,60 @@ struct SettingsView: View {
     }
 }
 
+/// Store decimal mph as integer tenths to avoid rounding drift in the controls.
+struct TreadmillPresets: RawRepresentable, Equatable {
+    static let key = "Treadmill.speedPresets"
+    var tenths = [12, 15, 18, 21]
+    var rawValue: String { tenths.map(String.init).joined(separator: ",") }
+
+    init() {}
+
+    init?(rawValue: String) {
+        let entries = rawValue.components(separatedBy: ",")
+        let values = entries.compactMap { Int($0) }
+        guard entries.count == tenths.count, values.count == tenths.count, values.allSatisfy({ (6...38).contains($0) }),
+              values == Array(Set(values)).sorted() else { return nil }
+        tenths = values
+    }
+
+    func range(at index: Int) -> ClosedRange<Int> {
+        let low = index == 0 ? 6 : tenths[index - 1] + 1
+        let high = index == tenths.count - 1 ? 38 : tenths[index + 1] - 1
+        return low...high
+    }
+}
+
 private struct TreadmillSettings: View {
     @ObservedObject private var link = TreadmillSession.shared.bluetooth
+    @AppStorage(TreadmillPresets.key) private var presets = TreadmillPresets()
     @State private var confirm = false
 
     var body: some View {
-        if link.paired {
-            Button("Forget TM12GY", role: .destructive) { confirm = true }
-                .confirmationDialog("Forget this treadmill?", isPresented: $confirm) {
-                    Button("Forget treadmill", role: .destructive, action: link.forget)
+        Form {
+            Section("Speed presets · mph") {
+                ForEach(presets.tenths.indices, id: \.self) { i in
+                    Stepper(value: Binding(
+                        get: { presets.tenths[i] },
+                        set: { value in
+                            var next = presets
+                            next.tenths[i] = value
+                            presets = next
+                        }
+                    ), in: presets.range(at: i)) {
+                        Text(String(format: "%.1f mph", Double(presets.tenths[i]) / 10)).monospacedDigit()
+                    }
                 }
-        }
+                Button("Restore defaults") { presets = TreadmillPresets() }
+            }
+            if link.paired {
+                Section {
+                    Button("Forget TM12GY", role: .destructive) { confirm = true }
+                        .disabled(link.engaged)
+                        .confirmationDialog("Forget this treadmill?", isPresented: $confirm) {
+                            Button("Forget treadmill", role: .destructive, action: link.forget)
+                        }
+                }
+            }
+        }.navigationTitle("Treadmill")
     }
 }

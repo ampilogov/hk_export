@@ -11,14 +11,21 @@ struct TreadmillState {
     }
 
     var phase: Phase = .unknown
+    private var cancellingStart = false
     var walk: TreadmillWalk?
     var completed: TreadmillWalk?
-    var observedElapsed: Int?
-    var observedDistance: Int?
-    var observedAscent: Int?
-    var showingMachineTotals: Bool {
-        walk == nil && (phase == .paused || phase == .countdown || (phase == .unknown && reading != nil))
+    // A connection can preview the machine without owning a recording.
+    private var requestedID: UUID?
+    var recordingID: UUID? { walk?.id ?? requestedID }
+    var requiresManualEnd: Bool { walk?.requiresManualEnd == true }
+
+    mutating func beginRecording(id: UUID) {
+        guard recordingID == nil else { return }
+        self = TreadmillState()
+        requestedID = id
+        phase = .countdown
     }
+
     var reading: TreadmillReading?
     var lastSpeedTarget: Double?
     var lastGradeTarget: Double?
@@ -27,11 +34,22 @@ struct TreadmillState {
     var adjustingSpeed: Bool { speedRequestedAt != nil }
     var adjustingGrade: Bool { gradeRequestedAt != nil }
     var history: [TreadmillPoint] = []
-    var stopSeen = false
-    private var pauseSeen = false
-    var halting: Bool { stopSeen || pauseSeen }
+    private var halt: TreadmillPacket?
+    var halting: Bool { halt != nil }
     private var segment = 0
-    private var suspectRestart: (packet: TreadmillPacket, reading: TreadmillReading)?
+    private var countdownSince: Double?
+    // The recorder receives the original bytes before this UI-only filter.
+    // FitShow idle/running can alternate during motion. Only use it to resolve
+    // a stationary machine whose FTMS status is unknown.
+    func livePacket(_ service: String, _ id: String, _ bytes: Data) -> TreadmillPacket? {
+        if service == "1826" && (id == "2ACD" || id == "2ADA") ||
+            service == "FFF0" && id == "FFF1" && reading?.speed == 0 && (phase == .coasting || phase == .unknown) {
+            return TreadmillPacket.decode(id, bytes)
+        }
+        return nil
+    }
+
+    private var firstMotion: (packet: TreadmillPacket, time: Double, date: Date)?
     private var stableSince: Double?
     private var pauseRequest: TreadmillSettingsSnapshot?
     private var chartStride = 1
@@ -51,6 +69,7 @@ struct TreadmillState {
     }
 
     mutating func requested(_ command: TreadmillCommand, at time: Double) {
+        if requestedID != nil && command == .stop { cancellingStart = true }
         switch command {
         case .speed(let value):
             lastSpeedTarget = value
@@ -75,9 +94,9 @@ struct TreadmillState {
         phase = .unknown
         stableSince = nil
         reading = nil
-        suspectRestart = nil
-        stopSeen = false
-        pauseSeen = false
+        firstMotion = nil
+        countdownSince = nil
+        halt = nil
         speedRequestedAt = nil
         gradeRequestedAt = nil
         lastSpeedTarget = nil
@@ -97,37 +116,37 @@ struct TreadmillState {
         chartSamples += 1
     }
 
-    /// Return a displaced walk when a stop and restart occurred while disconnected.
-    /// A pause preserves both counters. Require two moving packets with both counters
-    /// below the checkpoint before splitting, since a single packet can be stale.
-    @discardableResult
-    mutating func accept(_ packet: TreadmillPacket, time: Double, date: Date) -> TreadmillWalk? {
-        var displaced: TreadmillWalk?
+    mutating func accept(_ packet: TreadmillPacket, time: Double, date: Date) {
+        guard !requiresManualEnd else { return }
         if case let .measurement(speed, grade, distance, elapsed, _) = packet {
-            let candidate = suspectRestart
-            suspectRestart = nil
-            if let prior = walk, speed > 0, reading == nil || candidate != nil,
-               let distance, let oldDistance = prior.distance, distance < oldDistance,
-               let elapsed, elapsed < prior.elapsed {
-                if let candidate {
-                    displaced = prior
-                    self = TreadmillState()
-                    apply(candidate.packet, time: candidate.reading.time, date: candidate.reading.date)
-                } else {
-                    let sample = TreadmillReading(time: time, date: date, speed: speed, grade: grade)
-                    suspectRestart = (packet, sample)
-                    reading = sample
-                    phase = .walking
-                    return nil
+            // A stop may have been missed during a disconnect. Never merge a
+            // different machine session into the checkpoint or infer a stop time.
+            if let walk, reading == nil, speed > 0 || halt != .stopped {
+                let meters = walk.distance ?? 0
+                if (elapsed ?? walk.elapsed) < walk.elapsed || (distance ?? meters) < meters {
+                    self.walk?.requiresManualEnd = true
+                    return
                 }
-            } else if candidate != nil {
-                // Discard the unconfirmed reading without integrating a phantom interval.
-                reading = nil
+                // Keep waiting for comparable counters. The raw packet is already on file.
+                if (walk.elapsed > 0 && elapsed == nil) || (meters > 0 && distance == nil) { return }
             }
+            // The countdown can report target speed for several seconds.
+            // Keep only the preceding moving sample until the machine clock advances.
+            if requestedID != nil, speed > 0 {
+                if !cancellingStart, !halting, let first = firstMotion, time > first.time, time - first.time <= 2,
+                   countdownSince == nil || elapsed != 0 {
+                    reading = nil
+                    apply(first.packet, time: first.time, date: first.date)
+                } else {
+                    firstMotion = halting || cancellingStart ? nil : (packet, time, date)
+                    phase = .countdown
+                    reading = TreadmillReading(time: time, date: date, speed: speed, grade: grade)
+                    return
+                }
+            }
+            firstMotion = nil
         }
         apply(packet, time: time, date: date)
-        if walk == nil { suspectRestart = nil }
-        return displaced
     }
 
     private mutating func apply(_ packet: TreadmillPacket, time: Double, date: Date) {
@@ -138,26 +157,19 @@ struct TreadmillState {
         case .targetGrade(let value):
             if lastGradeTarget != value { gradeRequestedAt = nil }
             lastGradeTarget = value
-        case .steps, .runningSteps, .summary:
-            // The recorder already captured these bytes. They are not workout measurements.
-            return
         case .countdown:
-            guard phase != .walking else { return }
-            if walk == nil {
-                completed = nil
-                history.removeAll(keepingCapacity: true)
-                observedElapsed = nil
-                observedDistance = nil
-                observedAscent = nil
-            }
+            guard phase != .walking, halt != .stopped, requestedID == nil || !halting else { return }
+            firstMotion = nil
             phase = .countdown
-            stopSeen = false
-            pauseSeen = false
-        case .paused, .vendorPause:
-            stopSeen = false
+            countdownSince = countdownSince ?? time
+            halt = nil
+        case .paused:
+            guard halt != .stopped else { return }
+            firstMotion = nil
+            countdownSince = nil
             speedRequestedAt = nil
             gradeRequestedAt = nil
-            if !pauseSeen {
+            if halt != .paused {
                 // Never silently issue a speed or incline command on resume.
                 let prior = pauseRequest ?? walk?.settled
                 pauseRequest = nil
@@ -166,18 +178,13 @@ struct TreadmillState {
                 lastGradeTarget = nil
                 stableSince = nil
             }
-            pauseSeen = true
-            if reading?.speed == 0 {
-                phase = .paused
-            }
+            halt = .paused
+            if reading?.speed == 0 { pause() }
         case .stopped:
-            stopSeen = true
-            pauseSeen = false
+            firstMotion = nil
+            halt = .stopped
             if reading?.speed == 0 { finish() }
         case let .measurement(speed, grade, distance, elapsed, ascent):
-            observedElapsed = elapsed
-            observedDistance = distance
-            observedAscent = ascent
             let current = TreadmillReading(time: time, date: date, speed: speed, grade: grade)
             if let t = speedRequestedAt, time - t > 8 || abs(speed - (lastSpeedTarget ?? 0)) < 0.05 {
                 speedRequestedAt = nil
@@ -189,21 +196,16 @@ struct TreadmillState {
             reading = current
             let spacing = previous.map { time - $0.time }
             if speed > 0 {
-                if walk == nil {
-                    var new = TreadmillWalk(start: date)
+                countdownSince = nil
+                if let id = requestedID {
+                    requestedID = nil
+                    var new = TreadmillWalk(id: id, start: date)
                     new.partial = (elapsed ?? 0) > 2 || (distance ?? 0) > 0
-                    chartSamples = 0
-                    chartStride = 1
                     walk = new
-                    completed = nil
-                    history.removeAll(keepingCapacity: true)
                 } else if phase != .walking {
                     walk?.settled = nil
                 }
-                if phase != .walking {
-                    pauseSeen = false
-                    stopSeen = false
-                }
+                if phase != .walking, halt != .stopped { halt = nil }
                 // Keep the last steady settings through deceleration, including remote pauses.
                 if previous?.speed != speed || previous?.grade != grade || (spacing ?? 0) > 2 || stableSince == nil {
                     stableSince = time
@@ -222,9 +224,10 @@ struct TreadmillState {
             walk?.observe(distance: distance, elapsed: elapsed, ascent: ascent, grade: grade)
             if speed == 0 {
                 stableSince = nil
-                if stopSeen { finish() }
-                else if pauseSeen { phase = .paused }
-                else if phase != .countdown {
+                if halt == .stopped { finish() }
+                else if halt == .paused { pause() }
+                else if phase != .countdown || time - (countdownSince ?? time) > 10 {
+                    countdownSince = nil
                     if walk != nil { phase = .coasting }
                     else if elapsed == 0 && distance == 0 { phase = .idle }
                     else { phase = .unknown }
@@ -240,13 +243,22 @@ struct TreadmillState {
         }
     }
 
-    mutating func closeInterruptedWalk() {
-        guard reading == nil, walk != nil else { return }
+    private mutating func pause() {
+        phase = .paused
+        // A remote pause before confirmed motion cancels startup. A queued
+        // Finish still needs a stop response, even if pause arrives first.
+        if !cancellingStart { requestedID = nil }
+    }
+
+    mutating func endRecording() {
         finish()
         phase = .unknown
     }
 
     private mutating func finish() {
+        requestedID = nil
+        halt = nil
+        countdownSince = nil
         walk?.estimatedGrade = nil
         pauseRequest = nil
         if let walk { completed = walk }

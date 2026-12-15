@@ -1,6 +1,20 @@
 import Combine
 import UIKit
 
+struct TreadmillSummary: Codable {
+    let start: Date
+    let seconds: Double
+    let distance: Double
+    let ascent: Double
+
+    init(_ walk: TreadmillWalk) {
+        start = walk.start
+        seconds = walk.activeSeconds
+        distance = walk.integrated
+        ascent = walk.climb
+    }
+}
+
 /// Owned by the application. Switching tabs must never interrupt a Bluetooth callback or an open file.
 @MainActor
 final class TreadmillSession: ObservableObject {
@@ -12,18 +26,24 @@ final class TreadmillSession: ObservableObject {
     @Published private(set) var healthMessage: String?
     @Published private(set) var saving = false
     @Published private(set) var healthError: String?
-    @Published private(set) var refreshing = false
+    private var refreshing = false
     @Published private var unstaged: [UUID: TreadmillHealthWorkout] = [:]
     @Published private var loadedRatings = false
 
     var startBlocked: Bool {
-        state.walk == nil && (!loadedRatings || !unstaged.isEmpty || !pending.isEmpty || saving)
+        state.recordingID == nil && (!loadedRatings || !unstaged.isEmpty || !pending.isEmpty || saving)
     }
     private lazy var recorder = TreadmillRecorder { [weak self] in self?.problem = $0 }
     private var subscriptions = Set<AnyCancellable>()
     private var lastCheckpoint = 0.0
     private let directory = TreadmillHealthWriter.checkpoints
     private var started = false
+    private var deadline: DispatchWorkItem?
+    private static let summaryKey = "Treadmill.lastWalk"
+    @Published private(set) var lastWalk: TreadmillSummary?
+    var recording: Bool { state.recordingID != nil }
+    private var now: Double { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
+
     private var device: TreadmillDevice? {
         didSet {
             guard device != oldValue else { return }
@@ -36,6 +56,10 @@ final class TreadmillSession: ObservableObject {
         guard !started else { return }
         started = true
         _ = recorder
+        if let data = UserDefaults.standard.data(forKey: Self.summaryKey) {
+            lastWalk = try? JSONDecoder().decode(TreadmillSummary.self, from: data)
+        }
+        bluetooth.loadPairing()
         recover()
         bluetooth.onIdentity = { [weak self] identity in
             guard let self else { return }
@@ -50,94 +74,174 @@ final class TreadmillSession: ObservableObject {
             if service == "180A", kind == "received", let characteristic, let data {
                 self.device?.observe(characteristic, bytes: data)
             }
-            self.recorder.record(kind, workoutID: self.state.walk?.id, service: service,
+            guard let id = self.state.recordingID else { return }
+            self.recorder.record(kind, workoutID: id, service: service,
                                  characteristic: characteristic, data: data, detail: detail)
         }
         bluetooth.onPacket = { [weak self] service, characteristic, bytes in
-            guard (service == "1826" || (service == "FFF0" && characteristic == "FFF1")),
-                  let packet = TreadmillPacket.decode(characteristic, bytes) else { return }
-            self?.receive(packet)
+            guard let self, self.bluetooth.engaged,
+                  let packet = self.state.livePacket(service, characteristic, bytes) else { return }
+            self.bluetooth.observeMachine(packet, isFTMS: service == "1826")
+            self.receive(packet)
         }
-        bluetooth.onDisconnect = { [weak self] in
+        bluetooth.onInterruption = { [weak self] in
             guard let self else { return }
             self.state.interrupted()
             self.checkpoint()
-            self.recorder.finalize()
+            if self.state.walk != nil { self.recorder.flush() }
         }
-        bluetooth.onCommandFailed = { [weak self] in self?.state.commandFailed($0) }
-        bluetooth.setWorkoutActive(state.walk != nil)
-        bluetooth.begin()
-        Timer.publish(every: 1, on: .main, in: .common).autoconnect().sink { [weak self] _ in
-            guard let self, let reading = self.state.reading,
-                  Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 - reading.time > 3 else { return }
-            self.state.interrupted()
-            self.checkpoint()
-        }.store(in: &subscriptions)
+        bluetooth.onCommandFailed = { [weak self] command in
+            guard let self else { return }
+            self.state.commandFailed(command)
+            if self.recording, self.state.walk == nil, !command.reducesMotion, !self.bluetooth.haltUnconfirmed {
+                self.problem = self.bluetooth.issue ?? "Start failed. Check the belt."
+                self.release()
+            }
+        }
+        if recording, !state.requiresManualEnd {
+            bluetooth.open()
+            bluetooth.setWorkoutActive(true)
+        }
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in
-                self?.checkpoint()
-                self?.recorder.flush()
+                guard let self else { return }
+                if !self.recording { self.disconnect(); return }
+                self.checkpoint()
+                self.recorder.flush()
             }.store(in: &subscriptions)
         NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in self?.refreshEffort() }.store(in: &subscriptions)
         refreshEffort()
     }
 
-    func command(_ command: TreadmillCommand) {
-        recorder.recordAction(command, workoutID: state.walk?.id)
-        switch command {
-        case .start: guard !startBlocked, state.phase == .idle || state.phase == .paused else { return }
-        case .speed, .incline: guard state.phase == .walking && !state.halting else { return }
-        case .stop, .pause: break
-        }
-        guard bluetooth.send(command, freshStart: state.phase == .idle) else { return }
-        state.requested(command, at: Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9)
+    func connect() {
+        guard !bluetooth.engaged, !recording, !startBlocked else { return }
+        state = TreadmillState()
+        problem = nil
+        healthMessage = nil
+        bluetooth.open()
+        scheduleDeadline(seconds: 45)
     }
 
-    func closeInterruptedWalk() {
-        guard !bluetooth.connected, state.reading == nil, let walk = state.walk else { return }
-        state.closeInterruptedWalk()
-        if let finished = state.completed, finished.id == walk.id {
-            finish(finished, offline: true)
+    private func scheduleDeadline(seconds: Double) {
+        deadline?.cancel()
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.state.walk == nil, self.bluetooth.engaged else { return }
+            let message = self.recording
+                ? "Movement unconfirmed. Check the belt and use the remote."
+                : "Connection expired. Wake the treadmill and reconnect."
+            self.release()
+            self.problem = message
         }
+        deadline = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: task)
+    }
+
+    func disconnect() {
+        guard !recording, bluetooth.engaged else { return }
+        release()
+    }
+
+    private func release() {
+        deadline?.cancel()
+        deadline = nil
+        state = TreadmillState()
+        bluetooth.close()
+        recorder.finalize()
+        device = nil
+    }
+
+    func startWorkout(from phase: TreadmillState.Phase) {
+        guard phase == state.phase, !recording, !startBlocked, bluetooth.isReady, bluetooth.pendingCommand == nil,
+              UIApplication.shared.applicationState == .active,
+              state.phase == .idle || state.phase == .paused || state.phase == .walking else { return }
+        let id = UUID()
+        recorder.prepareStart()
+        state.beginRecording(id: id)
+        recorder.record("recordingRequested", workoutID: id, detail: bluetooth.activeFeeds)
+        if phase != .walking {
+            recorder.recordAction(.start, workoutID: id)
+            guard bluetooth.send(.start, freshStart: phase == .idle) else {
+                release()
+                problem = "Couldn’t start. Check the treadmill."
+                return
+            }
+            state.requested(.start, at: now)
+        }
+        // Joining an already moving belt never sends a motion command.
+        bluetooth.setWorkoutActive(true)
+        scheduleDeadline(seconds: 15)
+    }
+
+    func command(_ command: TreadmillCommand) {
+        guard let id = state.recordingID else { return }
+        switch command {
+        case .start: guard state.walk != nil, state.phase == .paused else { return }
+        case .speed, .incline: guard state.phase == .walking && !state.halting else { return }
+        case .pause: guard state.walk != nil else { return }
+        case .stop: break
+        }
+        recorder.recordAction(command, workoutID: id)
+        guard bluetooth.send(command) else { return }
+        state.requested(command, at: now)
+    }
+
+    // Explicitly end the local recording without implying a physical stop.
+    func endRecording() {
+        guard recording else { return }
+        state.endRecording()
+        if let finished = state.completed { finish(finished, offline: true) }
+        else { release() }
     }
 
     private func receive(_ packet: TreadmillPacket) {
-        let now = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9
-        bluetooth.observeMachine(packet)
-        let prior = state.walk?.id
+        let now = self.now
+        let hadWalk = state.walk != nil
+        let wasRecording = recording
         let phase = state.phase
-        let displaced = state.accept(packet, time: now, date: Date())
-        if let displaced { finish(displaced) }
+        state.accept(packet, time: now, date: Date())
+        if state.requiresManualEnd {
+            checkpoint()
+            bluetooth.close()
+            recorder.flush()
+            return
+        }
         if let walk = state.walk {
-            if prior != walk.id {
+            if !hadWalk {
+                deadline?.cancel()
+                deadline = nil
+                recorder.confirmStart()
                 state.walk?.device = device
                 healthMessage = nil
                 recorder.record("workoutStarted", workoutID: walk.id)
-                bluetooth.setWorkoutActive(true)
             }
-            if prior != walk.id || phase != state.phase || now - lastCheckpoint >= 5 {
+            if !hadWalk || phase != state.phase || now - lastCheckpoint >= 5 {
                 checkpoint()
                 lastCheckpoint = now
             }
-        } else if let prior, let finished = state.completed, finished.id == prior {
-            finish(finished)
+        } else if wasRecording && !recording {
+            if let finished = state.completed { finish(finished) }
+            else { release() }
+            return
         }
-        if case let .measurement(speed, grade, _, _, _) = packet {
+        if case let .measurement(speed, _, _, _, _) = packet {
             let paused: Bool? = state.phase == .paused ? true : (speed > 0 || state.phase == .idle ? false : nil)
-            bluetooth.report(speed: speed, incline: grade, paused: paused)
+            bluetooth.report(speed: speed, paused: paused)
         }
     }
 
     private func finish(_ finished: TreadmillWalk, offline: Bool = false) {
+        save(finished, finished: true)
         recorder.record(offline ? "workoutClosedOffline" : "workoutFinished", workoutID: finished.id)
-        recorder.finalize()
-        bluetooth.setWorkoutActive(false)
+        release()
+        lastWalk = TreadmillSummary(finished)
+        if let data = try? JSONEncoder().encode(lastWalk) {
+            UserDefaults.standard.set(data, forKey: Self.summaryKey)
+        }
         if finished.intervals.isEmpty {
             try? FileManager.default.removeItem(at: file(finished.id))
             healthMessage = "Too few readings for a Health workout. Raw data retained."
         } else {
-            save(finished, finished: true)
             stage(finished)
         }
     }
@@ -180,12 +284,15 @@ final class TreadmillSession: ObservableObject {
                 if saved.finished { stage(saved.walk) }
                 else if saved.walk.end > (latest?.end ?? .distantPast) { latest = saved.walk }
             }
-            if var walk = latest {
-                walk.partial = true
-                walk.gaps += 1
-                state.walk = walk
+            if var walk = latest,
+               walk.requiresManualEnd == true || (bluetooth.paired && walk.device?.id == bluetooth.pairedID) {
                 device = walk.device
-                recorder.record("workoutRecovered", workoutID: walk.id)
+                if walk.requiresManualEnd != true {
+                    walk.partial = true
+                    walk.gaps += 1
+                    recorder.record("workoutRecovered", workoutID: walk.id)
+                }
+                state.walk = walk
             }
         } catch { problem = "Couldn't recover treadmill workout. \(error.localizedDescription)" }
     }
@@ -245,7 +352,7 @@ final class TreadmillSession: ObservableObject {
     }
 
     func rate(_ workout: TreadmillHealthWorkout, effort: Int) {
-        guard !saving, (1...10).contains(effort), state.walk == nil,
+        guard !saving, (1...10).contains(effort), !recording,
               pending.first?.id == workout.id else { return }
         saving = true
         Task {

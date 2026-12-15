@@ -22,39 +22,41 @@ struct TreadmillView: View {
     @ObservedObject private var session = TreadmillSession.shared
     @ObservedObject private var link = TreadmillSession.shared.bluetooth
     @State private var closeOffline = false
+    @AppStorage(TreadmillPresets.key) private var presets = TreadmillPresets()
     private enum Panel: String, Identifiable {
-        case diagnostics, rating, pairing, restore
+        case diagnostics, rating, pairing
         var id: String { rawValue }
     }
     @State private var panel: Panel?
+    @State private var promptedWalk: UUID?
     @State private var pulse: TreadmillPulse?
     @State private var visible = false
 
     private var data: TreadmillState { session.state }
-    private var totals: TreadmillWalk? { data.showingMachineTotals ? nil : data.walk ?? data.completed }
-    private var active: Bool { data.walk != nil || data.phase == .countdown || link.pendingCommand == .start }
-    private var mint: Color { Color(red: 0.39, green: 0.94, blue: 0.8) }
+    private var active: Bool { session.recording }
+    private var interrupted: Bool {
+        active && (!link.isReady || link.haltDelayed || data.phase == .unknown || data.phase == .coasting)
+    }
 
     var body: some View {
         GeometryReader { geometry in
             let wide = geometry.size.width > geometry.size.height
-            let compact = geometry.size.height < 650
-            let gap: CGFloat = compact ? 6 : 10
-            VStack(spacing: gap) {
+            let compact = geometry.size.height < 600
+            VStack(spacing: compact ? 6 : 12) {
                 header
-                if wide {
-                    HStack(spacing: 12) {
-                        console(compact: true)
-                        VStack(spacing: 6) {
-                            statistics(compact: true)
-                            controls
+                if active {
+                    if wide {
+                        HStack(spacing: 12) {
+                            VStack { metrics; controls }.frame(maxWidth: 250)
+                            adjustments(wide: true)
                         }
+                    } else {
+                        metrics
+                        adjustments(wide: false)
+                        controls
                     }
                 } else {
-                    console(compact: compact)
-                    statistics(compact: compact)
-                    trends
-                    controls
+                    idle(wide: wide)
                 }
             }
             .padding(.horizontal, compact ? 10 : 16)
@@ -63,23 +65,28 @@ struct TreadmillView: View {
             .dynamicTypeSize(...DynamicTypeSize.large)
         }
         .background(Color(uiColor: .systemGroupedBackground))
+        .confirmationDialog("End recording without stopping the treadmill?", isPresented: $closeOffline,
+                            titleVisibility: .visible) {
+            Button("End recording", role: .destructive, action: session.endRecording)
+        } message: {
+            Text("Use the remote to stop the belt. Only the recorded intervals will be saved.")
+        }
         .sheet(item: $panel) { selected in
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 15) {
                         switch selected {
                         case .pairing: pairing
-                        case .restore:
-                            if let saved = data.walk?.beforePause { restoreControls(saved) }
                         case .rating:
                             if let workout = session.pending.first {
                                 TreadmillRating(workout: workout, session: session).id(workout.id)
                             }
                         case .diagnostics:
                             LabeledContent("Bluetooth", value: link.connection)
+                            if link.connected { LabeledContent("Live feeds", value: link.activeFeeds) }
                             Text(link.lastConnectionEvent).font(.footnote).foregroundStyle(.secondary)
                             if let issue = link.issue { Text(issue).foregroundStyle(.orange) }
-                            if !link.connected && link.paired {
+                            if link.engaged && !link.connected && link.paired {
                                 Button("Retry connection") { link.retry() }
                             }
                             if let problem = session.problem {
@@ -92,32 +99,42 @@ struct TreadmillView: View {
                             }
                             if let message = session.healthMessage { Text(message) }
                             if let saved = data.walk?.beforePause, data.phase == .walking { restoreControls(saved) }
-                            TreadmillCharts(points: data.history, detailed: false)
+                            if !data.history.isEmpty { TreadmillCharts(points: data.history, detailed: false) }
                             details
+                            if active {
+                                Button("End recording without stopping", role: .destructive) {
+                                    panel = nil
+                                    closeOffline = true
+                                }
+                            }
                         }
                     }.padding().frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .navigationTitle(selected == .diagnostics ? "Diagnostics" :
                                     selected == .rating ? "Walk complete" :
-                                    selected == .restore ? "Restore settings" : "Pair treadmill")
+                                    "Pair treadmill")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    if selected != .rating { Button("Done") { panel = nil } }
+                    if selected == .rating {
+                        Button("Later") { panel = nil }.disabled(session.saving)
+                    } else {
+                        Button("Done") { panel = nil }
+                    }
                 }
-                .interactiveDismissDisabled(selected == .rating)
+                .interactiveDismissDisabled(selected == .rating && session.saving)
             }
             .presentationDetents(selected == .diagnostics ? [.large] : [.medium, .large])
         }
         .onChange(of: panel) { old, new in
-            if old == .pairing && new == nil && !link.paired { link.cancelPairing() }
+            if old == .pairing && new == nil && !link.paired { session.disconnect() }
         }
         .onChange(of: link.candidateID) { _, id in
             if id != nil { panel = .pairing }
             else if panel == .pairing { panel = nil }
         }
         .onChange(of: session.pending.first?.id, initial: true) { _, id in
-            if id != nil && !active && visible { panel = .rating }
-            else if id == nil && panel == .rating { panel = nil }
+            if id == nil && panel == .rating { panel = nil }
+            else { presentEffortIfNeeded() }
         }
         .onReceive(manager.sensorPublisher.filter { event in
             if case .hrSamples = event.data { return true }
@@ -132,199 +149,220 @@ struct TreadmillView: View {
         .onAppear {
             visible = true
             updateScreen()
-            if !active && !session.pending.isEmpty { panel = .rating }
+            presentEffortIfNeeded()
         }
-        .onDisappear { visible = false; updateScreen() }
+        .onDisappear { visible = false; updateScreen(); session.disconnect() }
         .onChange(of: active) { _, moving in
             if moving { panel = nil }
-            else if visible && !session.pending.isEmpty { panel = .rating }
+            else { presentEffortIfNeeded() }
             updateScreen()
         }
     }
 
+    // The start gate lives in the session. A pending rating must never trap
+    // the user in a sheet or block access to the pairing settings.
+    private func presentEffortIfNeeded() {
+        guard visible, !active, let id = session.pending.first?.id, promptedWalk != id else { return }
+        promptedWalk = id
+        panel = .rating
+    }
+
     private func updateScreen() { UIApplication.shared.isIdleTimerDisabled = visible && active }
 
-    private var notice: String? {
-        if data.walk != nil && data.reading == nil { return "Belt state unknown. Use the remote." }
-        if let problem = session.problem ?? link.issue ?? session.healthError { return problem }
-        if !active && !session.pending.isEmpty { return "Effort needed" }
-        if data.phase == .walking, let saved = data.walk?.beforePause, let reading = data.reading,
-           abs(reading.speed - saved.speed) > 0.05 || saved.grade != reading.grade { return "Before pause" }
-        if totals?.partial == true { return "Partial data" }
-        return session.healthMessage
+    private var status: String {
+        if data.requiresManualEnd { return "Recording interrupted" }
+        if link.haltDelayed { return "Check belt · use remote" }
+        if link.haltUnconfirmed { return link.pendingCommand == .pause ? "Pause requested" : "Stop requested" }
+        if active && !link.isReady { return "Signal lost · use remote" }
+        if active && data.walk == nil { return "Starting…" }
+        if link.pendingCommand == .start { return "Resuming…" }
+        if active && data.halting && data.phase != .paused { return "Waiting for belt" }
+        return active ? data.phase.rawValue : "Treadmill"
     }
 
     private var header: some View {
         HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Treadmill").font(.title2.bold())
-                HStack(spacing: 5) {
-                    Circle().fill(link.isReady ? Color.green : .orange).frame(width: 7, height: 7)
-                    Text(link.connection).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                }
-            }.lineLimit(1).minimumScaleFactor(0.75)
-            Spacer(minLength: 0)
-            if let notice {
-                Button {
-                    if !active && !session.pending.isEmpty { panel = .rating }
-                    else if data.phase == .walking && data.walk?.beforePause != nil &&
-                                session.problem == nil && link.issue == nil { panel = .restore }
-                    else { panel = .diagnostics }
-                } label: {
-                    Text(notice).font(.caption.weight(.semibold)).lineLimit(2).minimumScaleFactor(0.85)
-                }
+            if active {
+                Circle().fill(interrupted ? Color.orange : Color.green).frame(width: 10, height: 10)
             }
-            if !link.paired {
-                Button(link.pairing ? "Cancel" : "Pair") {
-                    if link.pairing { link.cancelPairing() } else { link.pair() }
-                }.buttonStyle(.borderedProminent)
-            } else if !link.connected {
-                Button("Retry", action: link.retry).buttonStyle(.bordered)
+            Text(status).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.6)
+            Spacer(minLength: 0)
+            if active && manager.isConnected {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let bpm = pulse?.isFresh(at: context.date) == true ? pulse?.bpm : nil
+                    Label(bpm.map(String.init) ?? "—", systemImage: "heart.fill")
+                        .foregroundStyle(.pink).monospacedDigit().accessibilityHint("Beats per minute")
+                }
             }
             Button { panel = .diagnostics } label: {
                 Image(systemName: "chart.xyaxis.line").font(.title3).frame(width: 44, height: 44)
-            }.accessibilityLabel("Diagnostics")
-        }.frame(height: 48)
+            }.accessibilityLabel("Charts and diagnostics")
+        }.frame(height: 44)
     }
 
-    private var trends: some View {
-        HStack(spacing: 10) {
-            trend("Speed", color: .teal) { $0.speed / 1.609344 }
-            trend("Reported incline", color: .indigo) { $0.incline }
+    private var warning: String? {
+        if data.requiresManualEnd {
+            return "Treadmill counters reset. End the previous recording. Use the remote for the belt."
         }
-        .frame(maxHeight: .infinity)
-        .opacity(data.history.isEmpty ? 0.55 : 1)
+        return session.problem ?? link.issue ?? session.healthError
     }
 
-    private func trend(_ title: String, color: Color, value: @escaping (TreadmillPoint) -> Double?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title).font(.caption.bold())
-                Spacer()
-                Text(data.history.isEmpty ? "Workout" : duration(Int(data.history.chartDuration))).font(.caption2).foregroundStyle(.secondary)
-            }
-            Canvas { context, size in
-                let points = data.history
-                let peak = max(1, points.compactMap(value).max() ?? 0)
-                var path = Path()
-                var segment: Int?
-                for i in 0...2 {
-                    let y = size.height * CGFloat(i) / 2
-                    var grid = Path()
-                    grid.move(to: .init(x: 0, y: y))
-                    grid.addLine(to: .init(x: size.width, y: y))
-                    context.stroke(grid, with: .color(.secondary.opacity(0.20)))
+    private func idle(wide: Bool) -> some View {
+        let layout = wide ? AnyLayout(HStackLayout(spacing: 20)) : AnyLayout(VStackLayout(spacing: 18))
+        return layout {
+            VStack(spacing: 14) {
+                if link.engaged {
+                    if !link.isReady { ProgressView() }
+                    Text(link.isReady ? data.phase.rawValue : link.connection).font(.title2.bold())
+                    if let reading = data.reading {
+                        Text(String(format: "%.1f mph   ·   %.0f%% incline", reading.speed / 1.609344, reading.grade ?? 0))
+                            .font(.headline.monospacedDigit())
+                    }
+                    Text("Preview only · No recording").foregroundStyle(.secondary)
+                } else if let last = session.lastWalk {
+                    Label("Last walk", systemImage: "figure.walk").font(.headline).foregroundStyle(.teal)
+                    Text(last.start.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
+                    Text(duration(last.seconds)).font(.system(size: 42, weight: .bold, design: .rounded))
+                    HStack {
+                        metric("Distance", String(format: "%.3f km", last.distance / 1000))
+                        Divider().frame(height: 35)
+                        metric("Est. ascent", String(format: "%.1f m", last.ascent))
+                    }
+                } else {
+                    Image(systemName: "figure.walk").font(.system(size: 60)).foregroundStyle(.teal)
+                    Text("Ready for a walk?").font(.title2.bold())
                 }
-                for point in points {
-                    guard let v = value(point) else { segment = nil; continue }
-                    let xy = CGPoint(x: size.width * points.position(of: point),
-                                     y: size.height * (1 - v / peak))
-                    if segment == point.segment { path.addLine(to: xy) } else { path.move(to: xy) }
-                    segment = point.segment
-                }
-                context.stroke(path, with: .color(color), lineWidth: 2)
             }
-        }.padding(10).background(.background, in: RoundedRectangle(cornerRadius: 14))
+            .monospacedDigit().padding(18).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.background, in: RoundedRectangle(cornerRadius: 24))
+            VStack(spacing: 10) {
+                if let warning {
+                    Button(warning) { panel = .diagnostics }.foregroundStyle(.orange)
+                } else if !link.engaged && session.pending.isEmpty {
+                    Text("Wake the treadmill with the remote, then connect.").foregroundStyle(.secondary)
+                }
+                if !session.pending.isEmpty {
+                    Button("Rate last walk") { panel = .rating }.buttonStyle(WalkButtonStyle(tint: .teal))
+                } else if !link.engaged {
+                    Button(link.paired ? "Connect" : "Pair treadmill", action: session.connect)
+                        .buttonStyle(WalkButtonStyle(tint: .accentColor)).disabled(session.startBlocked)
+                } else {
+                    if link.isReady {
+                        let phase = data.phase
+                        Button(phase == .walking ? "Record current walk" :
+                                phase == .paused ? "Resume and record" : "Start workout") {
+                            session.startWorkout(from: phase)
+                        }
+                        .id(phase)
+                        .buttonStyle(WalkButtonStyle(tint: .accentColor))
+                        .disabled(![.idle, .walking, .paused].contains(phase) || session.startBlocked)
+                    }
+                    Button("Disconnect", action: session.disconnect).frame(minHeight: 44)
+                }
+            }.multilineTextAlignment(.center).frame(maxWidth: .infinity)
+        }
     }
 
     @ViewBuilder private var pairing: some View {
         if let id = link.candidateID {
-            VStack {
-                Text("TM12GY • \(id.uuidString.suffix(6))").font(.headline)
-                Text("Confirm this is your treadmill. Turn off any other nearby TM12GY before pairing.")
-                    .font(.footnote)
-                HStack {
-                    Button("Cancel", action: link.cancelPairing)
-                    Button("Remember treadmill") { link.confirmPairing(id) }.buttonStyle(.borderedProminent)
-                }
-            }
-        } else {
-            Button(action: link.pair) {
-                Label("Pair TM12GY", systemImage: "antenna.radiowaves.left.and.right")
-                    .frame(maxWidth: .infinity)
-            }.buttonStyle(.borderedProminent).controlSize(.large)
+            Text("TM12GY · \(id.uuidString.suffix(6))").font(.title2.bold())
+            Text("Confirm this is your treadmill. Use one app at a time.")
+            Button("Pair treadmill") { link.confirmPairing(id) }.buttonStyle(.borderedProminent)
+            Button("Cancel", action: session.disconnect)
         }
     }
 
-    private var status: String {
-        if link.pendingCommand == .stop { return "Stopping…" }
-        if link.pendingCommand == .pause { return "Pausing…" }
-        if link.pendingCommand == .start { return "Starting…" }
-        if data.phase == .idle && data.completed != nil { return "Finished" }
-        return data.phase.rawValue
+    private func duration(_ seconds: Double) -> String {
+        let s = Int(seconds.rounded())
+        return String(format: "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
     }
 
-    private func console(compact: Bool) -> some View {
-        VStack(spacing: compact ? 4 : 8) {
-            HStack {
-                Label(status, systemImage: "figure.walk")
-                    .foregroundStyle(mint)
-                Spacer()
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let bpm = manager.isConnected && pulse?.isFresh(at: context.date) == true ? pulse?.bpm : nil
-                    Label((bpm.map(String.init) ?? "—") + " bpm", systemImage: "heart.fill")
-                        .foregroundStyle(bpm == nil ? Color.white.opacity(0.45) : .pink)
-                        .accessibilityHint(manager.deviceName ?? "Bluetooth heart rate sensor")
-                }
-            }.font(.subheadline.bold())
-            Text(duration(totals.map { Int($0.activeSeconds.rounded()) } ?? data.observedElapsed ?? 0))
-                .font(.system(size: compact ? 37 : 50, weight: .semibold, design: .rounded))
-                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
-            Divider().overlay(.white.opacity(0.2))
-            HStack(spacing: 20) {
-                adjustment(speed: true, compact: compact)
-                adjustment(speed: false, compact: compact)
+    private func metric(_ title: String, _ value: String) -> some View {
+        VStack(spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.title3.bold()).lineLimit(1).minimumScaleFactor(0.6)
+        }.frame(maxWidth: .infinity)
+    }
+
+    private var metrics: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 5) {
+                metric("Active time", duration(data.walk?.activeSeconds ?? 0))
+                metric("Distance", String(format: "%.3f km", (data.walk?.integrated ?? 0) / 1000))
+                metric("Est. ascent", String(format: "%.1f m", data.walk?.climb ?? 0))
+            }.monospacedDigit()
+            if let warning {
+                Text(warning).font(.caption.bold()).foregroundStyle(.orange).lineLimit(2)
             }
+        }.padding(9).background(.background, in: RoundedRectangle(cornerRadius: 15))
+    }
+
+    private func adjustments(wide: Bool) -> some View {
+        HStack(spacing: 12) {
+            adjustment(speed: false, wide: wide)
+            adjustment(speed: true, wide: wide)
         }
-        .padding(compact ? 8 : 15)
-        .foregroundStyle(.white)
-        .background(LinearGradient(colors: [Color(red: 0.08, green: 0.19, blue: 0.23),
-                                            Color(red: 0.06, green: 0.10, blue: 0.16)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
-    private func duration(_ seconds: Int) -> String {
-        String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
-    }
-
-    private var gradeHint: String {
-        guard let reported = data.reading?.grade, let estimate = data.walk?.estimatedGrade,
-              reported - estimate > 0.1 else { return " " }
-        return String(format: "Est. %.1f%% ↑", estimate)
-    }
-
-    private func adjustment(speed: Bool, compact: Bool) -> some View {
+    private func adjustment(speed: Bool, wide: Bool) -> some View {
         let value = speed ? data.reading.map { $0.speed / 1.609344 } : data.reading?.grade
         let target = speed ? data.lastSpeedTarget.map { $0 / 1.609344 } : data.lastGradeTarget
-        let name = speed ? "Speed" : "Incline"
-        let format = speed ? "%.1f" : "%.0f"
         let adjusting = speed ? data.adjustingSpeed : data.adjustingGrade
-        return VStack(spacing: compact ? 1 : 4) {
-            Text(speed ? "Speed · mph" : "Incline · %").font(.subheadline)
-            Text(value.map { String(format: format, $0) } ?? "—")
-                .font(.system(size: compact ? 27 : 35, weight: .medium, design: .rounded)).monospacedDigit()
-            Text(adjusting ? target.map { "Target " + String(format: format, $0) } ?? " " :
-                 speed ? " " : gradeHint)
-                .font(.caption).foregroundStyle(mint)
-            HStack(spacing: 8) {
-                ForEach([-1, 1], id: \.self) { direction in
-                    let step = speed ? 0.1 : 1
-                    let base = ((adjusting ? target : nil) ?? value ?? 0) / step
-                    let next = (base.rounded() + Double(direction)) * step
-                    Button {
-                        session.command(speed ? .speed(min(6.11, max(0.96, next * 1.609344))) : .incline(next))
-                    } label: {
-                        Image(systemName: direction > 0 ? "plus" : "minus")
-                            .frame(maxWidth: .infinity, minHeight: 46)
-                            .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 12))
+        let current = adjusting ? target : value
+        let scale = speed ? 10.0 : 1.0
+        let selected = current.map { Int(($0 * scale).rounded()) }
+        let bounds = speed ? 6...38 : 0...15
+        let name = speed ? "Speed" : "Incline"
+        let tint = speed ? Color.blue : Color.teal
+        let levels = speed ? presets.tenths : [0, 5, 10, 15]
+        let rows = wide ? [levels] : [Array(levels.prefix(2)), Array(levels.suffix(2))]
+        let enabled = link.isReady && !link.haltUnconfirmed && link.pendingCommand == nil &&
+            data.phase == .walking && !data.halting && value != nil
+        func label(_ number: Double) -> String { String(format: speed ? "%.1f" : "%.0f", number) }
+        func set(_ amount: Int) {
+            session.command(speed ? .speed(min(6.11, Double(amount) / 10 * 1.609344)) : .incline(Double(amount)))
+        }
+        return VStack(spacing: wide ? 4 : 8) {
+            VStack(spacing: 1) {
+                Text(speed ? "Speed · mph" : "Incline · %").font(.subheadline.bold()).foregroundStyle(.secondary)
+                HStack(spacing: 5) {
+                    Text(value.map(label) ?? "—").font(.system(size: wide ? 26 : 38, weight: .bold, design: .rounded))
+                    if adjusting, let target {
+                        Text("→ " + label(target)).font(.headline).foregroundStyle(tint)
                     }
-                    .disabled(!link.isReady || link.pendingCommand != nil || data.phase != .walking ||
-                              data.halting || value == nil || next < (speed ? 0.59 : 0) || next > (speed ? 3.81 : 15))
-                    .accessibilityLabel("\(direction > 0 ? "Increase" : "Decrease") \(name)")
+                }.lineLimit(1).minimumScaleFactor(0.65)
+            }.monospacedDigit()
+            ForEach([1, -1], id: \.self) { direction in
+                let next = (selected ?? 0) + direction
+                Button { set(next) } label: {
+                    Image(systemName: direction > 0 ? "plus" : "minus")
+                        .font(.system(size: wide ? 29 : 40, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: .infinity)
+                        .background(tint.opacity(direction > 0 ? 0.22 : 0.12), in: RoundedRectangle(cornerRadius: 19))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(!enabled || !bounds.contains(next))
+                .accessibilityLabel("\(direction > 0 ? "Increase" : "Decrease") \(name)")
+            }
+            ForEach(rows.indices, id: \.self) { row in
+                HStack(spacing: 5) {
+                    ForEach(rows[row], id: \.self) { level in
+                        Button { set(level) } label: {
+                            Text(label(Double(level) / scale)).font(.headline.monospacedDigit())
+                                .minimumScaleFactor(0.7).lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(selected == level ? tint.opacity(0.35) : Color(uiColor: .secondarySystemGroupedBackground),
+                                            in: RoundedRectangle(cornerRadius: 12))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).disabled(!enabled)
+                        .allowsHitTesting(selected != level)
+                        .accessibilityAddTraits(selected == level ? .isSelected : [])
+                        .accessibilityLabel("\(name) \(label(Double(level) / scale)) \(speed ? "mph" : "percent")")
+                    }
                 }
             }
-        }.frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder private func restoreControls(_ saved: TreadmillSettingsSnapshot) -> some View {
@@ -352,64 +390,31 @@ struct TreadmillView: View {
         }
     }
 
-    private func statistics(compact: Bool) -> some View {
-        let meters = totals?.integrated ?? data.observedDistance.map(Double.init)
-        let gain = totals?.climb ?? data.observedAscent.map(Double.init)
-        let distance = meters.map { String(format: "%.3f km", $0 / 1000) }
-        let ascent = gain.map { String(format: "%.1f m", $0) }
-        return HStack(spacing: 10) {
-            stat(compact, "Distance", distance, "point.topleft.down.to.point.bottomright.curvepath")
-            stat(compact, totals == nil ? "Ascent" : "Est. ascent", ascent, "mountain.2")
-        }
-    }
-
-    private func stat(_ compact: Bool, _ title: String, _ number: String?, _ icon: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Label(title, systemImage: icon).font(.subheadline).foregroundStyle(.secondary)
-            Text(number ?? "—").font(.title2.bold()).monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(compact ? 7 : 11)
-            .background(.background, in: RoundedRectangle(cornerRadius: 18))
-    }
-
     private var controls: some View {
-        HStack {
-            if link.pendingCommand == .start || data.phase == .walking || data.phase == .countdown || data.phase == .coasting ||
-                (active && data.phase == .unknown) {
-                Button { session.command(.pause) } label: {
-                    Label("Pause", systemImage: "pause.fill").frame(maxWidth: .infinity)
-                }.disabled(!link.canStop || link.pendingCommand == .stop || link.pendingCommand == .pause)
-            } else if !session.pending.isEmpty && data.walk == nil {
-                Button { panel = .rating } label: {
-                    Label("Rate walk", systemImage: "gauge.with.dots.needle.50percent")
-                        .frame(maxWidth: .infinity)
-                }
+        HStack(spacing: 10) {
+            if interrupted {
+                Button("End recording") { closeOffline = true }.buttonStyle(WalkButtonStyle(tint: .orange))
+            } else if data.phase == .paused, data.walk != nil {
+                Button("Resume") { session.command(.start) }
+                    .buttonStyle(WalkButtonStyle(tint: .blue))
+                    .disabled(link.pendingCommand != nil || link.haltUnconfirmed)
             } else {
-                Button { session.command(.start) } label: {
-                    Label(data.phase == .paused ? "Resume" : "Start", systemImage: "play.fill")
-                        .frame(maxWidth: .infinity)
-                }.disabled(!link.isReady || link.pendingCommand != nil || session.startBlocked ||
-                           !(data.phase == .idle || data.phase == .paused))
+                Button("Pause") { session.command(.pause) }
+                    .buttonStyle(WalkButtonStyle(tint: .blue))
+                    .disabled(data.walk == nil || !link.canStop || link.pendingCommand?.reducesMotion == true)
             }
-            Button(role: .destructive) { session.command(.stop) } label: {
-                Label(link.pendingCommand == .stop ? "Stopping…" : "Finish", systemImage: "stop.fill")
-                    .frame(maxWidth: .infinity)
-            }
-            .disabled(!link.canStop || !(active || data.phase == .paused) || link.pendingCommand == .stop)
-        }.buttonStyle(.borderedProminent).controlSize(.large)
+            Button("Finish") { session.command(.stop) }
+                .buttonStyle(WalkButtonStyle(tint: .red))
+                .disabled(!link.canStop || link.pendingCommand == .stop)
+        }
     }
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 9) {
-            if !link.connected && data.walk != nil {
-                Button("Close interrupted session", role: .destructive) { closeOffline = true }
-                    .confirmationDialog("Finish with the recorded data? This cannot stop the belt.",
-                                        isPresented: $closeOffline, titleVisibility: .visible) {
-                        Button("Close session", role: .destructive, action: session.closeInterruptedWalk)
-                    }
-            }
-            if let totals {
+            if let totals = data.walk {
+                if totals.partial { Text("Partial workout data").foregroundStyle(.orange) }
                 LabeledContent("Signal gaps", value: String(totals.gaps))
-                LabeledContent("Device time", value: duration(totals.elapsed))
+                LabeledContent("Device time", value: duration(Double(totals.elapsed)))
                 LabeledContent("Device distance", value: totals.distance.map { "\($0) m" } ?? "—")
                 LabeledContent("Integrated speed", value: String(format: "%.2f m", totals.integrated))
                 if let d = totals.distance {
@@ -420,16 +425,27 @@ struct TreadmillView: View {
                 LabeledContent("Distance × grade", value: String(format: "%.2f m", totals.distanceClimb))
                 Text("Estimated ascent assumes a six-second rise from 0 to 15%.")
                     .foregroundStyle(.secondary)
-                if data.walk != nil {
-                    Text("Health preview").font(.headline)
-                    Text(totals.health.preview).foregroundStyle(.secondary)
-                }
+                Text("Health preview").font(.headline)
+                Text(totals.health.preview).foregroundStyle(.secondary)
             }
             if manager.isConnected {
                 LabeledContent("Heart rate sensor", value: manager.deviceName ?? "Bluetooth")
             }
-            if !data.history.isEmpty && !data.showingMachineTotals { TreadmillCharts(points: data.history, detailed: true) }
+            if !data.history.isEmpty { TreadmillCharts(points: data.history, detailed: true) }
         }.font(.footnote).monospacedDigit().padding(.top)
+    }
+}
+
+private struct WalkButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    let tint: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.headline).lineLimit(1).minimumScaleFactor(0.65)
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .foregroundStyle(.white)
+            .background(tint, in: RoundedRectangle(cornerRadius: 17))
+            .opacity(enabled ? (configuration.isPressed ? 0.65 : 1) : 0.4)
     }
 }
 
@@ -446,7 +462,11 @@ private struct TreadmillRating: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("How hard was this walk?").font(.headline)
-            Text(workout.start.formatted()).font(.caption)
+            Text(workout.start.formatted(date: .abbreviated, time: .standard)).font(.caption)
+            if session.pending.count > 1 {
+                Text("\(session.pending.count) walks need effort · oldest first")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if workout.savedWorkoutID != nil {
                 Label("Walk saved to Health", systemImage: "checkmark.circle")
                     .font(.footnote).foregroundStyle(.secondary)

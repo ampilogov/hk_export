@@ -1,3 +1,4 @@
+import CoreBluetooth
 import Foundation
 import XCTest
 @testable import fitness_exporter
@@ -7,6 +8,16 @@ final class TreadmillBluetoothTests: XCTestCase {
         // On the iPhone, 2A37 notifications replaced both 2ACD and FFF1 streams.
         XCTAssertEqual(TreadmillBluetooth.serviceIDs, ["1826", "FFF0", "180A"])
         XCTAssertFalse(TreadmillBluetooth.serviceIDs.contains("180D"))
+        XCTAssertEqual(TreadmillBluetooth.required, ["2ACD", "2ADA", "2AD9"])
+    }
+
+    func test_subscribeToEveryPassiveWorkoutFeed_withoutRequiringOptionalFeedsForControl() {
+        for service in ["1826", "FFF0"] {
+            XCTAssertTrue(TreadmillBluetooth.subscribes(service: service, properties: [.read, .notify]))
+            XCTAssertTrue(TreadmillBluetooth.subscribes(service: service, properties: [.indicate, .write]))
+            XCTAssertFalse(TreadmillBluetooth.subscribes(service: service, properties: [.write]))
+        }
+        XCTAssertFalse(TreadmillBluetooth.subscribes(service: "180D", properties: [.notify]))
     }
 
     func test_encoding_isLittleEndianWithinModelLimits() {
@@ -82,8 +93,8 @@ final class TreadmillBluetoothTests: XCTestCase {
         for scenario in 0...4 {
             var queue = preparingStart()
             switch scenario {
-            case 0: queue.remoteHalt()
-            case 1: queue.observedStart()
+            case 0: queue.observeStatus(.stopped)
+            case 1: queue.observeStatus(.countdown)
             case 2: queue.cancelMotionRequests()
             case 3: XCTAssertTrue(queue.observeSpeedTarget(3.86))
             default: break
@@ -137,23 +148,94 @@ final class TreadmillBluetoothTests: XCTestCase {
         XCTAssertNil(stale.next(fresh: false))
         XCTAssertNil(stale.next(fresh: true))
         var halted = authorizedQueue(.start)
-        halted.remoteHalt()
+        halted.observeStatus(.stopped)
         XCTAssertNil(halted.next(fresh: true))
         var started = authorizedQueue(.start)
-        started.observedStart()
+        started.observeStatus(.countdown)
         XCTAssertNil(started.next(fresh: true))
+    }
+
+    func test_repeatedRemoteHalt_cancelsStartWhileWaitingForControl() throws {
+        for bytes in [Data([2, 1]), Data([2, 2])] {
+            let halt = try XCTUnwrap(TreadmillPacket.decode("2ADA", bytes))
+            var queue = TreadmillCommandQueue()
+            queue.observeStatus(halt)
+            XCTAssertTrue(queue.enqueue(.start, freshStart: halt == .stopped))
+            XCTAssertEqual(queue.next(fresh: true), Data([0]))
+            queue.observeStatus(halt)
+            queue.acknowledge()
+            queue.indicate(Data([0x80, 0, 1]))
+            queue.complete()
+            XCTAssertNil(queue.next(fresh: true))
+            XCTAssertNil(queue.pending)
+        }
+    }
+
+    func test_vendorPause_cannotConfirmAnFTMSProcedure() {
+        var queue = authorizedQueue(.pause)
+        XCTAssertEqual(queue.next(fresh: true), TreadmillCommand.pause.bytes)
+        queue.acknowledge()
+        queue.observeStatus(.paused, isFTMS: false)
+        XCTAssertFalse(queue.retireObservedTransition())
     }
 
     func test_remoteStop_cannotBeUndoneByDelayedStartAcknowledgement() {
         var queue = authorizedQueue(.start)
         XCTAssertEqual(queue.next(fresh: true), Data([7]))
         XCTAssertTrue(queue.enqueue(.speed(2)))
-        queue.remoteHalt()
+        queue.observeStatus(.stopped)
         queue.acknowledge()
         queue.indicate(Data([0x80, 7, 1]))
         queue.complete()
         XCTAssertNil(queue.confirming)
         XCTAssertNil(queue.next(fresh: true))
+    }
+
+    func test_delayedProcedureReply_requiresDeliveryAndMatchingMachineTransition() {
+        let transitions: [(TreadmillCommand, TreadmillPacket)] = [
+            (.start, .countdown), (.stop, .stopped), (.pause, .paused)
+        ]
+        for (command, event) in transitions {
+            var queue = authorizedQueue(command)
+            XCTAssertEqual(queue.next(fresh: true), command.bytes)
+            queue.observeStatus(event)
+            XCTAssertFalse(queue.retireObservedTransition())
+            queue.acknowledge()
+            XCTAssertTrue(queue.retireObservedTransition())
+            XCTAssertNil(queue.pending)
+            XCTAssertNil(queue.next(fresh: true))
+            queue.indicate(Data([0x80, command.bytes!.first!, 1]))
+            XCTAssertNil(queue.pending)
+        }
+    }
+
+    func test_missingControlGrant_cannotBeBypassedByAnotherMachinesStatus() {
+        var queue = TreadmillCommandQueue()
+        XCTAssertTrue(queue.enqueue(.speed(1.13)))
+        XCTAssertEqual(queue.next(fresh: true), Data([0]))
+        queue.acknowledge()
+        XCTAssertTrue(queue.enqueue(.stop))
+        queue.observeStatus(.paused)
+        XCTAssertFalse(queue.retireObservedTransition())
+        XCTAssertFalse(queue.hasControl)
+        XCTAssertEqual(queue.waiting, [.stop])
+        queue.indicate(Data([0x80, 0, 1]))
+        queue.complete()
+        XCTAssertEqual(queue.next(fresh: false), TreadmillCommand.stop.bytes)
+    }
+
+    func test_delayedStartResponse_onlyAllowsQueuedHalt() {
+        var queue = authorizedQueue(.start)
+        XCTAssertEqual(queue.next(fresh: true), Data([7]))
+        queue.acknowledge()
+        queue.observeStatus(.paused)
+        XCTAssertFalse(queue.retireObservedTransition())
+        queue.observeStatus(.countdown)
+        XCTAssertTrue(queue.enqueue(.stop))
+        XCTAssertTrue(queue.retireObservedTransition())
+        XCTAssertEqual(queue.next(fresh: false), TreadmillCommand.stop.bytes)
+        queue.indicate(Data([0x80, 7, 1]))
+        XCTAssertNil(queue.current?.result)
     }
 
     func test_controlDenied_dropsPendingStart() {
@@ -188,15 +270,15 @@ final class TreadmillBluetoothTests: XCTestCase {
 
     func test_remotePause_preservesFinishDuringAndAfterStopWrite() {
         var queue = authorizedQueue(.stop)
-        queue.remoteHalt(stopped: false)
+        queue.observeStatus(.paused)
         XCTAssertEqual(queue.next(fresh: true), TreadmillCommand.stop.bytes)
-        queue.remoteHalt(stopped: false)
+        queue.observeStatus(.paused)
         queue.acknowledge()
         queue.indicate(Data([0x80, 8, 1]))
         queue.complete()
-        queue.remoteHalt(stopped: false)
+        queue.observeStatus(.paused)
         XCTAssertEqual(queue.confirming, .stop)
-        queue.remoteHalt(stopped: true)
+        queue.observeStatus(.stopped)
         XCTAssertNil(queue.pending)
     }
 

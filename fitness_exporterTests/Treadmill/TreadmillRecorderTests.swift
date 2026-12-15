@@ -4,6 +4,7 @@ import zlib
 
 final class TreadmillRecorderTests: XCTestCase {
     private var root: URL!
+    private let walkID = UUID()
     private var working: URL { root.appendingPathComponent("Working") }
     private var recordings: URL { root.appendingPathComponent("Recordings") }
 
@@ -102,6 +103,54 @@ final class TreadmillRecorderTests: XCTestCase {
         XCTAssertEqual(try UploadHelper.inventory(in: recordings).summary.pendingCount, published.count)
     }
 
+    func test_startup_cancellationPublishesNothing_andConfirmedStartRetainsCommand() throws {
+        var files: [URL] = []
+        let recorder = TreadmillRecorder(working: working, recordings: recordings, enqueue: { files.append($0) })
+        recorder.prepareStart()
+        recorder.recordAction(.start, workoutID: UUID())
+        recorder.finalize()
+        recorder.waitForPublication()
+        XCTAssertTrue(files.isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: working.path).isEmpty)
+
+        recorder.prepareStart()
+        recorder.recordAction(.start, workoutID: walkID)
+        recorder.record("received", workoutID: walkID, data: Data([1]))
+        recorder.confirmStart()
+        recorder.record("workoutFinished", workoutID: walkID)
+        recorder.finalize()
+        recorder.waitForPublication()
+        XCTAssertEqual(files.count, 1)
+        let events = try decode(XCTUnwrap(files.first)).events
+        XCTAssertEqual(events.map(\.kind), ["action", "received", "workoutFinished"])
+        XCTAssertTrue(events.allSatisfy { $0.workoutID == walkID.uuidString })
+    }
+
+    func test_workout_preservesAllFeedsIncludingDuplicatesAndMalformedPackets() throws {
+        var files: [URL] = []
+        let recorder = TreadmillRecorder(working: working, recordings: recordings, enqueue: { files.append($0) })
+        let packets: [(String, String, Data)] = [
+            ("1826", "2ACD", Data([1,32,165,1,0])),
+            ("FFF0", "FFF1", Data([2,81,0,81,3])),
+            ("FFF0", "FFF1", Data([2,81,0,81,3])),
+            ("FFF0", "FFF1", Data([2,81,3,0xff])),
+            ("1826", "2AD3", Data([0,1])),
+            ("1826", "2ADA", Data([4])),
+            ("1826", "2AD9", Data([128,7,1]))
+        ]
+        recorder.prepareStart()
+        for (service, id, bytes) in packets {
+            recorder.record("received", workoutID: walkID, service: service, characteristic: id, data: bytes)
+        }
+        recorder.confirmStart()
+        recorder.finalize()
+        recorder.waitForPublication()
+        let events = try decode(XCTUnwrap(files.first)).events
+        XCTAssertEqual(events.map(\.data), packets.map { $0.2 })
+        XCTAssertEqual(events.map(\.characteristic), packets.map { $0.1 })
+        XCTAssertEqual(events.map(\.service), packets.map { $0.0 })
+    }
+
     func test_recording_preservesRawPacketsIntentAndOrderAcrossBoundaries() throws {
         var completed: [URL] = []
         let recorder = TreadmillRecorder(working: working, recordings: recordings, enqueue: { completed.append($0) })
@@ -118,7 +167,7 @@ final class TreadmillRecorderTests: XCTestCase {
 
         recorder.finalize()
         recorder.finalize()
-        recorder.record("disconnected", data: Data())
+        recorder.record("disconnected", workoutID: walkID, data: Data())
         recorder.finalize()
         recorder.waitForPublication()
 
@@ -140,15 +189,15 @@ final class TreadmillRecorderTests: XCTestCase {
         let next = try decode(XCTUnwrap(completed.last))
         XCTAssertNotEqual(next.recordingID, recording.recordingID)
         XCTAssertEqual(next.events.first?.hasData, true)
-        XCTAssertEqual(next.events.first?.hasWorkoutID, false)
+        XCTAssertEqual(next.events.first?.workoutID, walkID.uuidString)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: working.path).isEmpty)
     }
 
     func test_relaunch_recoversCompleteFramesBeforeTornWriteAndResumes() throws {
         do {
             let recorder = TreadmillRecorder(working: working, recordings: recordings, enqueue: { _ in XCTFail() })
-            recorder.record("before")
-            recorder.record("torn")
+            recorder.record("before", workoutID: walkID)
+            recorder.record("torn", workoutID: walkID)
             recorder.flush()
         }
         let journal = try pendingJournal()
@@ -158,7 +207,7 @@ final class TreadmillRecorderTests: XCTestCase {
 
         var completed: [URL] = []
         let recorder = TreadmillRecorder(working: working, recordings: recordings, enqueue: { completed.append($0) })
-        recorder.record("after")
+        recorder.record("after", workoutID: walkID)
         recorder.finalize()
         recorder.waitForPublication()
         XCTAssertEqual(try completed.map { try decode($0).events.map(\.kind) }, [["before"], ["after"]])
@@ -167,8 +216,8 @@ final class TreadmillRecorderTests: XCTestCase {
 
     func test_recovery_skipsBadCRCWithoutDiscardingNextRecord() throws {
         let recorder = TreadmillRecorder(working: working, recordings: recordings, enqueue: { _ in XCTFail() })
-        recorder.record("damaged")
-        recorder.record("intact")
+        recorder.record("damaged", workoutID: walkID)
+        recorder.record("intact", workoutID: walkID)
         recorder.flush()
         let journal = try pendingJournal()
         var bytes = try Data(contentsOf: journal)
@@ -183,12 +232,12 @@ final class TreadmillRecorderTests: XCTestCase {
 
     func test_recovery_resynchronizesAfterCorruptLengthAndKeepsOriginal() throws {
         let recorder = TreadmillRecorder(working: working, recordings: recordings, enqueue: { _ in XCTFail() })
-        recorder.record("first")
+        recorder.record("first", workoutID: walkID)
         recorder.flush()
         let journal = try pendingJournal()
         let offset = try Data(contentsOf: journal).count
-        recorder.record("damaged")
-        recorder.record("intact")
+        recorder.record("damaged", workoutID: walkID)
+        recorder.record("intact", workoutID: walkID)
         recorder.flush()
         var bytes = try Data(contentsOf: journal)
         bytes[offset + 7] = 0xff
@@ -206,7 +255,7 @@ final class TreadmillRecorderTests: XCTestCase {
             original = $0
             throw CocoaError(.fileWriteOutOfSpace)
         })
-        recorder.record("action")
+        recorder.record("action", workoutID: walkID)
         recorder.finalize()
         recorder.waitForPublication()
         let file = try XCTUnwrap(original)
@@ -230,7 +279,7 @@ final class TreadmillRecorderTests: XCTestCase {
             if attempted.count == 1 { throw CocoaError(.fileWriteOutOfSpace) }
             retried.fulfill()
         }, retryDelay: 0.02)
-        recorder.record("connected")
+        recorder.record("connected", workoutID: walkID)
         recorder.finalize()
         wait(for: [retried], timeout: 3)
         recorder.waitForPublication()
@@ -246,7 +295,7 @@ final class TreadmillRecorderTests: XCTestCase {
                 published = file
                 throw CocoaError(.fileWriteOutOfSpace)
             })
-            recorder.record("received", service: "1826", characteristic: "2ACD", data: Data([1, 32, 8, 0, 0]))
+            recorder.record("received", workoutID: walkID, service: "1826", characteristic: "2ACD", data: Data([1, 32, 8, 0, 0]))
             recorder.finalize()
             recorder.waitForPublication()
         }
@@ -275,7 +324,7 @@ final class TreadmillRecorderTests: XCTestCase {
             _ = try queue.enqueue(fileURL: url)
         })
         let id = UUID()
-        recorder.recordAction(.start, workoutID: nil)
+        recorder.recordAction(.start, workoutID: id)
         recorder.recordAction(.speed(3.866), workoutID: id)
         recorder.recordAction(.pause, workoutID: id)
         recorder.recordAction(.stop, workoutID: id)
@@ -299,15 +348,15 @@ final class TreadmillRecorderTests: XCTestCase {
         do {
             let recorder = TreadmillRecorder(working: working, recordings: recordings, enqueue: { published.append($0) })
             recorder.identify(device)
-            recorder.record("connected")
+            recorder.record("connected", workoutID: walkID)
             device.observe("2A26", bytes: Data("v1.7.0\0".utf8))
             device.observe("2A24", bytes: Data("FS-BT-F5".utf8))
             recorder.identify(device)
-            recorder.record("received", service: "180A", characteristic: "2A24", data: Data("FS-BT-F5".utf8))
+            recorder.record("received", workoutID: walkID, service: "180A", characteristic: "2A24", data: Data("FS-BT-F5".utf8))
             recorder.finalize()
             recorder.recordEffort(5, workoutID: UUID())
             recorder.identify(other)
-            recorder.record("connected")
+            recorder.record("connected", workoutID: walkID)
             recorder.waitForPublication()
         }
         let recovery = TreadmillRecorder(working: working, recordings: recordings, enqueue: { published.append($0) })

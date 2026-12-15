@@ -26,8 +26,8 @@ fileprivate struct _GeneratedWithProtocGenSwiftVersion: SwiftProtobuf.ProtobufAP
 
 /// Each .pb.gz file decompresses to exactly one Recording. Parse as a normal
 /// protobuf message. Event order is acquisition order, including duplicates.
-/// The app closes files at workout or link boundaries. Several files can share
-/// a workout ID. A file can also include idle events without a workout.
+/// New files only contain events from an explicit workout. Recovery and a later
+/// effort entry can share its workout ID. Older files can contain idle data.
 struct TMRecording: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -149,7 +149,7 @@ struct TMEvent: @unchecked Sendable {
   /// Elapsed since boot, including sleep.
   var monotonicNanoseconds: UInt64 = 0
 
-  /// Open vocabulary. Preserve unfamiliar kinds. Initial values:
+  /// Open vocabulary. Preserve unfamiliar kinds. Kinds include recordingRequested (active feeds in detail), statusConfirmed,
   /// connected (peripheral UUID in detail), disconnected (reason in detail),
   /// discoveryError, read, readError, subscribe, subscription (result in detail),
   /// received (read response, notification, or indication), write (submitted
@@ -157,7 +157,7 @@ struct TMEvent: @unchecked Sendable {
   /// workoutStarted, workoutFinished, workoutRecovered, workoutClosedOffline.
   var kind: String = String()
 
-  /// App workout UUID when known.
+  /// Required for new events. Older recordings may omit it.
   var workoutID: String {
     get {return _workoutID ?? String()}
     set {_workoutID = newValue}

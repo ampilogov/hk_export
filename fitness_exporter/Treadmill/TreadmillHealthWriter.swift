@@ -52,9 +52,9 @@ enum TreadmillHealthError: LocalizedError {
 /// Independent of the recording and upload queues. A crash before the effort prompt or during
 /// a HealthKit call leaves the workout in Application Support for the next foreground launch.
 actor TreadmillHealthWriter {
-    static let checkpoints = URL.applicationSupportDirectory.appending(path: "TreadmillState")
+    static let checkpoints = TreadmillRecorder.sessionsURL.appending(path: "State")
     static let shared = TreadmillHealthWriter(
-        directory: URL.applicationSupportDirectory.appending(path: "TreadmillHealth", directoryHint: .isDirectory),
+        directory: TreadmillRecorder.sessionsURL.appending(path: "Health", directoryHint: .isDirectory),
         checkpoints: checkpoints,
         save: { try await TreadmillHealthStore().saveWorkout($0) },
         link: { try await TreadmillHealthStore().linkEffort($0, to: $1) }

@@ -41,8 +41,9 @@ struct TreadmillDevice: Codable, Equatable {
 /// so a lengthy recovery or an unavailable upload database cannot stall capture.
 final class TreadmillRecorder {
     static let recordingsURL = URL.documentsDirectory.appending(path: "Treadmill/Recordings", directoryHint: .isDirectory)
-    private static let workingURL = URL.applicationSupportDirectory
-        .appending(path: "Treadmill/Working", directoryHint: .isDirectory)
+    // Only user-started sessions can enter the recovery pipeline.
+    static let sessionsURL = URL.applicationSupportDirectory.appending(path: "Treadmill/Sessions", directoryHint: .isDirectory)
+    private static let workingURL = sessionsURL.appending(path: "Working", directoryHint: .isDirectory)
 
     private let working: URL
     private let recordings: URL
@@ -60,6 +61,22 @@ final class TreadmillRecorder {
         writer.async {
             if self.device?.id != value?.id { self.closeActive() }
             self.device = value
+        }
+    }
+
+    // Retain the short start sequence in memory until belt movement is confirmed.
+    // Cancelled connections and failed starts never publish a file.
+    private var startup: [TMEvent]?
+
+    func prepareStart() {
+        writer.async { self.startup = [] }
+    }
+
+    func confirmStart() {
+        writer.async {
+            let events = self.startup ?? []
+            self.startup = nil
+            for event in events { self.append(event) }
         }
     }
 
@@ -90,7 +107,7 @@ final class TreadmillRecorder {
         writer.async { self.recover() }
     }
 
-    func recordAction(_ command: TreadmillCommand, workoutID: UUID?) {
+    func recordAction(_ command: TreadmillCommand, workoutID: UUID) {
         let action: TMEvent.OneOf_Action
         switch command {
         case .start: action = .motion(.startOrResume)
@@ -108,7 +125,7 @@ final class TreadmillRecorder {
     }
 
     func record(
-        _ kind: String, workoutID: UUID? = nil, service: String? = nil,
+        _ kind: String, workoutID: UUID, service: String? = nil,
         characteristic: String? = nil, data: Data? = nil, detail: String? = nil,
         action: TMEvent.OneOf_Action? = nil
     ) {
@@ -117,16 +134,19 @@ final class TreadmillRecorder {
         event.monotonicNanoseconds = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
         event.kind = kind
         event.action = action
-        if let workoutID { event.workoutID = workoutID.uuidString }
+        event.workoutID = workoutID.uuidString
         if let service { event.service = service }
         if let characteristic { event.characteristic = characteristic }
         if let data { event.data = data }
         if let detail { event.detail = detail }
-        writer.async { [event] in self.append(event) }
+        writer.async { [event] in
+            if self.startup != nil { self.startup?.append(event) }
+            else { self.append(event) }
+        }
     }
 
     func finalize() {
-        writer.async { self.closeActive() }
+        writer.async { self.startup = nil; self.closeActive() }
     }
 
     /// Push pending events to disk when entering the background. Finalization

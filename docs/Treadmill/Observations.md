@@ -42,8 +42,18 @@ The app reconnected to a paused unit showing eight seconds elapsed. After the au
 
 On a subsequent iPhone walk the first moving measurement preceded the FTMS step jump from 0 to 337. The count reached 376 by pause, doubled to 752 on resume and finished at 797. On a later restart the counter jumped from zero to 421 about 3.7 seconds into the walk. A short baseline window cannot reliably distinguish delayed carryover from real steps.
 
-At 2.41 km/h the walker reported roughly steady rhythm while the counter rose from around 78 steps/min on level ground to over 130 at 15%. Keep both raw streams for offline analysis only. The app omits treadmill steps and cadence from the dashboard and HealthKit.
+At 2.41 km/h the walker reported roughly steady rhythm while the counter rose from around 78 steps/min on level ground to over 130 at 15%. Keep received step packets for offline analysis only. The app omits treadmill steps and cadence from the dashboard and HealthKit.
 
 The reported ramp to 15% took about three seconds. The walker estimated the deck took roughly twice as long. Estimated ascent limits upward change to 2.5 percentage points per second. This approximation does not modify the displayed reported grade, controls or raw data. No descent calibration was measured.
+
+## December 14, 2026 overlapping app connections
+
+Two installations observed the same walk and allocated different IDs within 3 ms. Each had its own HealthKit handoff. A separate countdown produced one 0.96 km/h packet followed 183 ms later by zero and an idle frame. This generated an additional workout and effort prompt.
+
+During the same test, the control response to Start arrived about nine seconds after the write. FTMS had already reported countdown, and the app tore down its connection at four seconds. FitShow idle and running frames alternated while FTMS still reported zero. The trace establishes the timing but does not isolate the source of the delay. Recheck latency on a long single-client walk with continuous FTMS and FitShow notifications.
+
+## Storage estimate
+
+A synthetic hour of Protobuf events at two main and two step packets per second compressed to 188 kB. Adding four 17-byte FitShow notifications per second brought the total to 408 kB (28,800 packets, 2.75 MB before gzip). The simulation varied timestamps, elapsed time, distance, incline and step counts. Actual sizes depend on packet timing, other feeds and control traffic. These figures describe the final file. The private working journal is uncompressed.
 
 [Back to Treadmill](../Treadmill.md)

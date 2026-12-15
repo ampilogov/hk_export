@@ -2,9 +2,6 @@ import Foundation
 
 enum TreadmillPacket: Equatable {
     case measurement(speed: Double, incline: Double?, distance: Int?, elapsed: Int?, ascent: Int?)
-    case steps(Int)
-    case runningSteps(Int), vendorPause(Int)
-    case summary(Int)
     case countdown, paused, stopped
     case targetSpeed(Double), targetGrade(Double)
 
@@ -24,21 +21,14 @@ enum TreadmillPacket: Equatable {
                 return nil
             }
         case "FFF1":
-            guard b.count >= 5, b.first == 2, b.last == 3,
-                  b.dropFirst().dropLast(2).reduce(0, ^) == b[b.count-2] else { return nil }
-            switch (b[1], b[2], b.count) {
-            case (0x51, 0, 5): return .stopped
-            case (0x51, 2, 6): return .countdown
-            case (0x51, 3, 17): return .runningSteps(word(11))
-            case (0x51, 10, 17): return .vendorPause(word(11))
-            case (0x52, 0, 14): return .summary(word(9))
-            default: return nil
-            }
+            // Only pause is safe to use as a fallback. Idle frames can arrive
+            // during deceleration. All vendor bytes are already recorded.
+            guard b.count == 17, b.starts(with: [2, 0x51, 10]), b.last == 3,
+                  b.dropFirst().dropLast(2).reduce(0, ^) == b[15] else { return nil }
+            return .paused
         case "2ACD":
             guard b.count >= 2 else { return nil }
             let flags = word(0)
-            // TM12GY extension. Retain the full payload in the log even if the high byte changes.
-            if flags == 0x2001, b.count == 5, b[4] == 0 { return .steps(word(2)) }
             guard flags & 0xe001 == 0, b.count >= 4 else { return nil }
             var i = 4
             var distance, elapsed, ascent: Int?
@@ -94,10 +84,11 @@ struct TreadmillWalk: Codable {
     var distanceClimb = 0.0
     var gaps = 0
     var partial = false
+    var requiresManualEnd: Bool?
     var intervals: [TreadmillHealthInterval] = []
 
-    init(start: Date) {
-        self.id = UUID()
+    init(id: UUID, start: Date) {
+        self.id = id
         self.start = start
         end = start
     }

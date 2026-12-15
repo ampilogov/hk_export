@@ -896,7 +896,7 @@
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "fitness-exporter-Artem-Info.plist";
-				INFOPLIST_KEY_CFBundleDisplayName = "HK Export";
+				INFOPLIST_KEY_CFBundleDisplayName = "HK Export Dev";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Connect to your heart rate sensor and control and record your treadmill walks.";
 				INFOPLIST_KEY_NSHealthShareUsageDescription = "Read workouts and health measurements for export and to avoid duplicate recordings.";
@@ -941,7 +941,7 @@
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "fitness-exporter-Artem-Info.plist";
-				INFOPLIST_KEY_CFBundleDisplayName = "HK Export";
+				INFOPLIST_KEY_CFBundleDisplayName = "HK Export Dev";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Connect to your heart rate sensor and control and record your treadmill walks.";
 				INFOPLIST_KEY_NSHealthShareUsageDescription = "Read workouts and health measurements for export and to avoid duplicate recordings.";
