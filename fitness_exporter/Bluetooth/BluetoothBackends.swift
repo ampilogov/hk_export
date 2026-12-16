@@ -293,6 +293,17 @@ final class GenericBackend: NSObject, CBPeripheralDelegate, BluetoothBackend {
     }
 }
 
+/// Operations for one H10, kept separate from the SDK's other device APIs so
+/// the same callback and retry paths can run against simulated streams.
+struct PolarStreamingClient {
+    let connect: () throws -> Void
+    let disconnect: () throws -> Void
+    let requestSettings: (PolarDeviceDataType) -> Single<PolarSensorSetting>
+    let hr: () -> Observable<PolarHrData>
+    let ecg: (PolarSensorSetting) -> Observable<PolarEcgData>
+    let acc: (PolarSensorSetting) -> Observable<PolarAccData>
+}
+
 /// Handles streaming of additional data via Polar SDK.
 final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStateObserver,
     PolarBleApiDeviceInfoObserver, PolarBleApiDeviceFeaturesObserver, BluetoothBackend
@@ -314,8 +325,8 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
         // Polar SDK uses its own streaming API; no CoreBluetooth data handled.
     }
 
-    private let deviceId: String
-    private var api: PolarBleApi?
+    private let client: PolarStreamingClient
+    private let scheduleReconnectTimeout: (TimeInterval, DispatchWorkItem) -> Void
     private var settingsDisposeBag = DisposeBag()
     private var hrDisposable: Disposable?
     private var ecgDisposable: Disposable?
@@ -324,6 +335,8 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
     private var pendingStreams = Set<SensorStreamKind>()
     private var retryAttempts: [SensorStreamKind: Int] = [:]
     private var retryWorkItems: [SensorStreamKind: DispatchWorkItem] = [:]
+    private var pendingReconnect: DispatchWorkItem?
+    private var awaitingStallDisconnect = false
     private var generationCounter = 0
     private var activeGeneration: Int?
     private var healthyGenerationByStream: [SensorStreamKind: Int] = [:]
@@ -335,11 +348,20 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
     )
     private let streamQueueKey = DispatchSpecificKey<Void>()
 
-    required init(deviceId: String) {
-        self.deviceId = deviceId
+    init(
+        client: PolarStreamingClient,
+        scheduleReconnectTimeout: @escaping (TimeInterval, DispatchWorkItem) -> Void = { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    ) {
+        self.client = client
+        self.scheduleReconnectTimeout = scheduleReconnectTimeout
         super.init()
         streamQueue.setSpecific(key: streamQueueKey, value: ())
-        api = PolarBleApiDefaultImpl.polarImplementation(
+    }
+
+    required convenience init(deviceId: String) {
+        var api = PolarBleApiDefaultImpl.polarImplementation(
             DispatchQueue.main,
             features: [
                 .feature_hr,
@@ -353,17 +375,24 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
                 .feature_polar_h10_exercise_recording,
             ]
         )
-        api?.observer = self
-        api?.deviceInfoObserver = self
-        api?.powerStateObserver = self
-        api?.deviceFeaturesObserver = self
-        api?.automaticReconnection = true
+        self.init(client: PolarStreamingClient(
+            connect: { try api.connectToDevice(deviceId) },
+            disconnect: { try api.disconnectFromDevice(deviceId) },
+            requestSettings: { api.requestStreamSettings(deviceId, feature: $0) },
+            hr: { api.startHrStreaming(deviceId) },
+            ecg: { api.startEcgStreaming(deviceId, settings: $0) },
+            acc: { api.startAccStreaming(deviceId, settings: $0) }
+        ))
+        api.observer = self
+        api.deviceInfoObserver = self
+        api.powerStateObserver = self
+        api.deviceFeaturesObserver = self
+        api.automaticReconnection = true
     }
 
     func connect() -> AnyPublisher<Void, Error> {
         do {
-            api?.automaticReconnection = true
-            try api?.connectToDevice(deviceId)
+            try client.connect()
             return Just(()).setFailureType(to: Error.self).eraseToAnyPublisher()
         } catch {
             return Fail(error: error).eraseToAnyPublisher()
@@ -371,9 +400,10 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
     }
 
     func disconnect() {
+        cancelPendingReconnect()
         _ = invalidateGenerationAfterDraining()
         resetStreams()
-        try? api?.disconnectFromDevice(deviceId)
+        try? client.disconnect()
     }
 
     func drainPendingEvents() {
@@ -384,23 +414,60 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
     }
 
     func restartStream(_ stream: SensorStreamKind, reason: String) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let generation = self.currentGeneration else { return }
-            guard
-                self.retryWorkItems[stream] == nil,
-                !self.pendingStreams.contains(stream)
-            else {
-                CustomLogger.log(
-                    "[Polar][\(stream.rawValue.uppercased())] Restart already pending; "
-                        + "keeping the existing retry schedule"
-                )
-                return
-            }
-            self.clearStream(stream)
-            self.lifecycleSubject.send(
-                .streamFailed(stream, generation: generation, message: reason)
-            )
-            self.scheduleRestart(stream, generation: generation)
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let generation = currentGeneration else { return }
+        guard retryWorkItems[stream] == nil, !pendingStreams.contains(stream) else {
+            CustomLogger.log("[Polar][\(stream.rawValue.uppercased())] Restart or settings request pending")
+            return
+        }
+        CustomLogger.log("[Polar][\(stream.rawValue.uppercased())] \(reason), restarting stream")
+        clearStream(stream)
+        lifecycleSubject.send(.streamFailed(stream, generation: generation, message: reason))
+        // The recorder already spaces out silent-stream retries. Leave time
+        // for disposal, without adding a second backoff to that interval.
+        scheduleRestart(stream, generation: generation, delay: 1)
+    }
+
+    func reconnectAfterStall(generation: Int) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard isGenerationActive(generation), pendingReconnect == nil else { return }
+        CustomLogger.log("[Polar] Stream recovery timed out, reconnecting generation \(generation)")
+        do {
+            try client.disconnect()
+        } catch {
+            CustomLogger.log("[Polar] Could not disconnect stalled device: \(error)")
+            return
+        }
+        // The SDK closes asynchronously. Reopen on deviceDisconnected, with a
+        // fallback in case the device went away without a close callback.
+        awaitingStallDisconnect = true
+        scheduleReconnect(after: 5)
+        reportConnectionLossIfNeeded(pairingError: false)
+    }
+
+    private func scheduleReconnect(after delay: TimeInterval) {
+        pendingReconnect?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.resumePendingReconnect() }
+        pendingReconnect = work
+        scheduleReconnectTimeout(delay, work)
+    }
+
+    private func cancelPendingReconnect() {
+        awaitingStallDisconnect = false
+        pendingReconnect?.cancel()
+        pendingReconnect = nil
+    }
+
+    private func resumePendingReconnect() {
+        guard pendingReconnect != nil else { return }
+        // A successful return can still leave the SDK waiting or do nothing.
+        // Keep one retry armed until deviceConnected or an explicit disconnect.
+        scheduleReconnect(after: 30)
+        do {
+            try client.connect()
+        } catch {
+            CustomLogger.log("[Polar] Reconnect failed: \(error)")
+            lifecycleSubject.send(.connectionFailed(message: error.localizedDescription))
         }
     }
 
@@ -412,8 +479,7 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
     deinit {
         _ = invalidateGenerationAfterDraining()
         resetStreams()
-        try? api?.disconnectFromDevice(deviceId)
-        api = nil
+        try? client.disconnect()
     }
 
     func deviceConnecting(_ polarDeviceInfo: PolarDeviceInfo) {
@@ -427,6 +493,7 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
     func deviceConnected(_ polarDeviceInfo: PolarDeviceInfo) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.cancelPendingReconnect()
             guard self.currentGeneration == nil else { return }
             self.resetStreams()
             let generation = self.activateNextGeneration()
@@ -438,8 +505,11 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.reportConnectionLossIfNeeded(pairingError: pairingError)
-            // Polar's automatic reconnection remains enabled. Calling
-            // disconnectFromDevice here would cancel the SDK's reconnect attempt.
+            // The close may arrive after the fallback ran. Handle it once so
+            // duplicate callbacks cannot bypass the retry interval.
+            guard self.awaitingStallDisconnect else { return }
+            self.awaitingStallDisconnect = false
+            self.resumePendingReconnect()
         }
     }
 
@@ -492,12 +562,8 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
 
     private func startEcgStreaming(settings: PolarSensorSetting, generation: Int) {
         guard isGenerationActive(generation), !startedStreams.contains(.ecg) else { return }
-        guard let api else {
-            handleStreamTermination(.ecg, generation: generation, message: "Polar API unavailable")
-            return
-        }
         startedStreams.insert(.ecg)
-        ecgDisposable = api.startEcgStreaming(deviceId, settings: settings)
+        ecgDisposable = client.ecg(settings)
             .subscribe { [weak self] event in
                 guard let self else { return }
                 switch event {
@@ -538,12 +604,8 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
 
     private func startAccStreaming(settings: PolarSensorSetting, generation: Int) {
         guard isGenerationActive(generation), !startedStreams.contains(.acc) else { return }
-        guard let api else {
-            handleStreamTermination(.acc, generation: generation, message: "Polar API unavailable")
-            return
-        }
         startedStreams.insert(.acc)
-        accDisposable = api.startAccStreaming(deviceId, settings: settings)
+        accDisposable = client.acc(settings)
             .subscribe { [weak self] event in
                 guard let self else { return }
                 switch event {
@@ -585,13 +647,10 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
     }
 
     private func startHrStreaming(generation: Int) {
-        guard isGenerationActive(generation), !startedStreams.contains(.hr) else { return }
-        guard let api else {
-            handleStreamTermination(.hr, generation: generation, message: "Polar API unavailable")
-            return
-        }
+        guard isGenerationActive(generation), !startedStreams.contains(.hr), retryWorkItems[.hr] == nil
+        else { return }
         startedStreams.insert(.hr)
-        hrDisposable = api.startHrStreaming(deviceId)
+        hrDisposable = client.hr()
             .subscribe { [weak self] event in
                 guard let self else { return }
                 switch event {
@@ -636,15 +695,11 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
 
     private func requestAndStart(_ stream: SensorStreamKind, generation: Int) {
         guard stream != .hr, isGenerationActive(generation) else { return }
-        guard !startedStreams.contains(stream), !pendingStreams.contains(stream) else { return }
-        guard let api else {
-            handleStreamTermination(stream, generation: generation, message: "Polar API unavailable")
-            return
-        }
-
+        guard !startedStreams.contains(stream), !pendingStreams.contains(stream), retryWorkItems[stream] == nil
+        else { return }
         pendingStreams.insert(stream)
         let feature: PolarDeviceDataType = stream == .ecg ? .ecg : .acc
-        api.requestStreamSettings(deviceId, feature: feature)
+        client.requestSettings(feature)
             .observe(on: MainScheduler.instance)
             .subscribe(
                 onSuccess: { [weak self] settings in
@@ -671,7 +726,7 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
                     }
                 },
                 onFailure: { [weak self] error in
-                    guard let self else { return }
+                    guard let self, self.isGenerationActive(generation) else { return }
                     self.pendingStreams.remove(stream)
                     self.handleStreamTermination(
                         stream,
@@ -697,20 +752,19 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
             self.lifecycleSubject.send(
                 .streamFailed(stream, generation: generation, message: message)
             )
-            self.scheduleRestart(stream, generation: generation)
+            let attempt = (self.retryAttempts[stream] ?? 0) + 1
+            self.retryAttempts[stream] = attempt
+            let delays: [TimeInterval] = [1, 2, 5, 10, 30]
+            let delay = delays[min(attempt - 1, delays.count - 1)]
+            self.scheduleRestart(stream, generation: generation, delay: delay)
         }
     }
 
-    private func scheduleRestart(_ stream: SensorStreamKind, generation: Int) {
+    private func scheduleRestart(_ stream: SensorStreamKind, generation: Int, delay: TimeInterval) {
         guard isGenerationActive(generation), retryWorkItems[stream] == nil else { return }
-        let attempt = (retryAttempts[stream] ?? 0) + 1
-        retryAttempts[stream] = attempt
-        let delays: [TimeInterval] = [1, 2, 5, 10, 30]
-        let delay = delays[min(attempt - 1, delays.count - 1)]
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.isGenerationActive(generation) else { return }
             self.retryWorkItems.removeValue(forKey: stream)
-            guard self.isGenerationActive(generation) else { return }
             if stream == .hr {
                 self.startHrStreaming(generation: generation)
             } else {
@@ -733,9 +787,11 @@ final class PolarSDKBackend: NSObject, PolarBleApiObserver, PolarBleApiPowerStat
         healthyGenerationByStream[stream] = generation
         generationLock.unlock()
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isGenerationActive(generation) else { return }
+            // A final packet may still be queued when its subscription ends.
+            // It must never cancel the pending replacement.
+            guard let self, self.isGenerationActive(generation), self.startedStreams.contains(stream)
+            else { return }
             self.retryAttempts.removeValue(forKey: stream)
-            self.retryWorkItems.removeValue(forKey: stream)?.cancel()
         }
     }
 

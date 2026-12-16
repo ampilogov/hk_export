@@ -34,6 +34,70 @@ enum RecordingInterruptionTiming {
     }
 }
 
+/// A subscription can stay open indefinitely without yielding another sample.
+/// Track each outage separately, even while a different stream keeps the gap open.
+struct RecordingStreamRecovery {
+    enum Action: Equatable {
+        case none
+        case restart(Set<SensorStreamKind>)
+        case reconnect
+    }
+
+    static let maximumSampleAge: TimeInterval = 10
+    private static let retryInterval: TimeInterval = 15
+    private static let reconnectDelay: TimeInterval = 30
+    private static let reconnectCooldown: TimeInterval = 300
+
+    private struct Outage {
+        let detectedAt: Date
+        var retryAt: Date
+    }
+
+    private var outages: [SensorStreamKind: Outage] = [:]
+    private var allowRestartsAt = Date.distantPast
+    private var allowReconnectAt = Date.distantPast
+
+    mutating func connected(at now: Date) {
+        outages.removeAll()
+        // The recorder's last timestamps may still belong to the old connection.
+        allowRestartsAt = now.addingTimeInterval(Self.maximumSampleAge)
+    }
+
+    mutating func streamReady(_ stream: SensorStreamKind) {
+        // A stream may recover and stall again between two background timer ticks.
+        outages.removeValue(forKey: stream)
+    }
+
+    mutating func action(
+        for staleStreams: Set<SensorStreamKind>,
+        connection: BluetoothConnectionStateMachine,
+        at now: Date
+    ) -> Action {
+        let stale = staleStreams.intersection(connection.requiredStreams)
+        outages = outages.filter { stale.contains($0.key) }
+        guard connection.isConnected, now >= allowRestartsAt, !stale.isEmpty else { return .none }
+
+        // Bound the silence even when the SDK is still waiting for stream settings
+        // or has an error retry pending and cannot accept a targeted restart.
+        if now >= allowReconnectAt,
+           outages.values.contains(where: { now.timeIntervalSince($0.detectedAt) >= Self.reconnectDelay }) {
+            allowReconnectAt = now.addingTimeInterval(Self.reconnectCooldown)
+            outages.removeAll()
+            return .reconnect
+        }
+
+        var restart = Set<SensorStreamKind>()
+        for stream in stale {
+            var outage = outages[stream] ?? Outage(detectedAt: now, retryAt: now)
+            guard now >= outage.retryAt else { continue }
+            restart.insert(stream)
+            outage.retryAt = now.addingTimeInterval(Self.retryInterval)
+            outages[stream] = outage
+        }
+        return restart.isEmpty ? .none : .restart(restart)
+    }
+}
+
 /// Handles periodic recording of raw sensor data and updates a Live Activity
 /// with the latest reception timestamps for RR/ECG/ACC streams.
 final class ContinuousRecorder: ObservableObject {
@@ -99,8 +163,6 @@ final class ContinuousRecorder: ObservableObject {
     private static let liveActivityMinimumUpdateInterval: TimeInterval = 30
     private static let watchdogRefreshInterval: TimeInterval = 60
     private static let recordingHealthRefreshInterval: TimeInterval = 5
-    private static let healthyStreamMaximumAge: TimeInterval = 15
-    private static let staleStreamMaximumAge: TimeInterval = 10
 
     private let manager: BluetoothManager
     private let recorder = SensorBagRecorder()
@@ -125,9 +187,6 @@ final class ContinuousRecorder: ObservableObject {
     private var durationSeconds = 0
     private var intervalSeconds = 0
     private var captureStart: Date?
-    private var lastRRReceivedAt: Date?
-    private var lastECGReceivedAt: Date?
-    private var lastACCReceivedAt: Date?
     private var lastLiveActivityUpdateAt: Date?
     private var activeRecordingID: UUID?
     private var healthKitImports: [PendingHealthKitImport] = []
@@ -142,7 +201,7 @@ final class ContinuousRecorder: ObservableObject {
     private var retainedBatches: [PendingBatch] = []
     private var sessionsAwaitingFinalization = Set<UUID>()
     private var activeInterruption: ActiveInterruption?
-    private var restartRequestedStreams = Set<SensorStreamKind>()
+    private var streamRecovery = RecordingStreamRecovery()
 
     /// Last reception timestamps for each sensor stream.
     @Published var lastRR: Date?
@@ -271,16 +330,13 @@ final class ContinuousRecorder: ObservableObject {
         lastRR = nil
         lastECG = nil
         lastACC = nil
-        lastRRReceivedAt = nil
-        lastECGReceivedAt = nil
-        lastACCReceivedAt = nil
         lastLiveActivityUpdateAt = nil
         lastWatchdogRefreshAt = nil
         lastWatchdogRR = nil
         lastWatchdogECG = nil
         lastWatchdogACC = nil
         activeInterruption = nil
-        restartRequestedStreams.removeAll()
+        streamRecovery = RecordingStreamRecovery()
         interruptionMessage = nil
         interruptionNotifier.cancelAll()
         let recordingID = UUID()
@@ -310,7 +366,6 @@ final class ContinuousRecorder: ObservableObject {
         subscriptions.removeAll()
         interruptionNotifier.cancelAll()
         activeInterruption = nil
-        restartRequestedStreams.removeAll()
         interruptionMessage = nil
         endLiveActivity()
         activeRecordingID = nil
@@ -327,38 +382,40 @@ final class ContinuousRecorder: ObservableObject {
     }
 
     private func checkStaleness() {
-        guard isRunning, let captureStart else { return }
+        guard isRunning, let captureStart, let snapshot = drainIngestion() else { return }
+        applyIngestionSnapshot(snapshot)
         let now = Date()
-        if let snapshot = drainIngestion() {
-            applyIngestionSnapshot(snapshot)
-        }
-        guard now.timeIntervalSince(captureStart) >= Self.staleStreamMaximumAge else {
-            return
-        }
-
         let lastReceived: [(SensorStreamKind, Date?)] = [
-            (.hr, lastRRReceivedAt),
-            (.ecg, lastECGReceivedAt),
-            (.acc, lastACCReceivedAt),
+            (.hr, snapshot.lastRR),
+            (.ecg, snapshot.lastECG),
+            (.acc, snapshot.lastACC),
         ]
         let stale = lastReceived.compactMap {
             stream, lastSeen -> (stream: SensorStreamKind, age: TimeInterval)? in
                 let age = now.timeIntervalSince(lastSeen ?? captureStart)
-                return age > Self.staleStreamMaximumAge
+                return age > RecordingStreamRecovery.maximumSampleAge
                     ? (stream, age) : nil
             }
         let staleStreams = Set(stale.map { $0.stream })
 
-        if staleStreams.isEmpty {
-            resolveInterruptionIfHealthy(at: now)
-        } else {
+        if !staleStreams.isEmpty {
             let names = staleStreams.map(\.rawValue).sorted().joined(separator: ", ")
             beginInterruption(
                 reason: "no recent \(names) data",
-                restartStreams: staleStreams,
                 at: now,
                 notificationElapsed: stale.map { $0.age }.max() ?? 0
             )
+        }
+
+        switch streamRecovery.action(for: staleStreams, connection: manager.connectionState, at: now) {
+        case .none:
+            break
+        case .restart(let streams):
+            for stream in streams {
+                manager.restartStream(stream, reason: "No recent samples")
+            }
+        case .reconnect:
+            manager.reconnectStalledPolar()
         }
     }
 
@@ -381,28 +438,24 @@ final class ContinuousRecorder: ObservableObject {
                 reason: "Polar connection failed: \(message)",
                 at: now
             )
-        case .streamReady:
+        case .streamReady(let stream, _):
+            streamRecovery.streamReady(stream)
             if let snapshot = drainIngestion() {
                 applyIngestionSnapshot(snapshot)
             }
-            resolveInterruptionIfHealthy(at: now)
-        case .connecting, .connected:
+        case .connected:
+            streamRecovery.connected(at: now)
+        case .connecting:
             break
         }
     }
 
     private func beginInterruption(
         reason: String,
-        restartStreams: Set<SensorStreamKind> = [],
         at date: Date,
         notificationElapsed: TimeInterval = 0
     ) {
         guard let recordingID = activeRecordingID else { return }
-
-        for stream in restartStreams
-        where restartRequestedStreams.insert(stream).inserted {
-            manager.restartStream(stream, reason: "No data received for 10 seconds")
-        }
 
         let estimatedStart = RecordingInterruptionTiming.estimatedStart(
             detectedAt: date,
@@ -447,17 +500,10 @@ final class ContinuousRecorder: ObservableObject {
         CustomLogger.log("[Continuous][Interrupted] \(safeReason)")
     }
 
-    private func resolveInterruptionIfHealthy(at date: Date) {
+    private func resolveInterruption(at date: Date) {
         guard
             let recordingID = activeRecordingID,
-            let interruption = activeInterruption,
-            manager.isReadyForRecording,
-            let rr = lastRRReceivedAt,
-            let ecg = lastECGReceivedAt,
-            let acc = lastACCReceivedAt,
-            date.timeIntervalSince(rr) <= Self.healthyStreamMaximumAge,
-            date.timeIntervalSince(ecg) <= Self.healthyStreamMaximumAge,
-            date.timeIntervalSince(acc) <= Self.healthyStreamMaximumAge
+            let interruption = activeInterruption
         else {
             return
         }
@@ -473,7 +519,6 @@ final class ContinuousRecorder: ObservableObject {
             )
         }
         activeInterruption = nil
-        restartRequestedStreams.removeAll()
         interruptionMessage = nil
         interruptionNotifier.resolve(sessionID: recordingID)
         CustomLogger.log(
@@ -501,7 +546,6 @@ final class ContinuousRecorder: ObservableObject {
             )
         }
         activeInterruption = nil
-        restartRequestedStreams.removeAll()
         interruptionMessage = nil
         interruptionNotifier.resolve(sessionID: recordingID)
     }
@@ -578,37 +622,34 @@ final class ContinuousRecorder: ObservableObject {
         guard activeRecordingID == snapshot.recordingID else { return }
         guard !requireRunning || isRunning else { return }
 
-        lastRRReceivedAt = snapshot.lastRR
-        lastECGReceivedAt = snapshot.lastECG
-        lastACCReceivedAt = snapshot.lastACC
         lastRR = snapshot.lastRR
         lastECG = snapshot.lastECG
         lastACC = snapshot.lastACC
 
         if snapshot.lastRR != nil || snapshot.lastECG != nil || snapshot.lastACC != nil {
             let now = Date()
-            resolveInterruptionIfHealthy(at: now)
-            refreshWatchdogIfHealthy(snapshot: snapshot, at: now)
+            updateRecordingHealth(snapshot: snapshot, at: now)
             updateLiveActivityIfDue(at: now)
         }
     }
 
-    private func refreshWatchdogIfHealthy(
+    private func updateRecordingHealth(
         snapshot: IngestionSnapshot,
         at now: Date
     ) {
-        guard isRunning else { return }
         guard
+            isRunning, manager.isReadyForRecording,
             let rr = snapshot.lastRR,
             let ecg = snapshot.lastECG,
             let acc = snapshot.lastACC,
-            now.timeIntervalSince(rr) <= Self.healthyStreamMaximumAge,
-            now.timeIntervalSince(ecg) <= Self.healthyStreamMaximumAge,
-            now.timeIntervalSince(acc) <= Self.healthyStreamMaximumAge
+            now.timeIntervalSince(rr) <= RecordingStreamRecovery.maximumSampleAge,
+            now.timeIntervalSince(ecg) <= RecordingStreamRecovery.maximumSampleAge,
+            now.timeIntervalSince(acc) <= RecordingStreamRecovery.maximumSampleAge
         else {
             return
         }
 
+        resolveInterruption(at: now)
         if let lastWatchdogRefreshAt,
             now.timeIntervalSince(lastWatchdogRefreshAt)
                 < Self.watchdogRefreshInterval

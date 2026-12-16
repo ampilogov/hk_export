@@ -223,10 +223,10 @@ class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
                 self?.eventSubject.send(event)
                 if
                     let stream = event.recordingHealthStream,
-                    self?.shouldPublishReady(stream: stream) == true
+                    let generation = self?.generationNeedingReadiness(for: stream)
                 {
                     DispatchQueue.main.async { [weak self] in
-                        self?.markStreamReady(stream)
+                        self?.markStreamReady(stream, generation: generation)
                     }
                 }
             }
@@ -330,6 +330,12 @@ class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         backend?.restartStream(stream, reason: reason)
     }
 
+    func reconnectStalledPolar() {
+        guard connectionState.wantsConnection, let generation = connectionState.generation,
+              let polar = backend as? PolarSDKBackend else { return }
+        polar.reconnectAfterStall(generation: generation)
+    }
+
     private var genericGenerationCounter = 0
 
     private func connectPolar(identifier: UUID, name: String?) {
@@ -389,9 +395,9 @@ class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         lifecycleSubject.send(event)
     }
 
-    private func markStreamReady(_ stream: SensorStreamKind) {
+    private func markStreamReady(_ stream: SensorStreamKind, generation: Int) {
         guard
-            let generation = connectionState.generation,
+            connectionState.generation == generation,
             connectionState.requiredStreams.contains(stream),
             !connectionState.readyStreams.contains(stream)
         else {
@@ -404,11 +410,11 @@ class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
         isConnected = connectionState.isConnected
     }
 
-    private func shouldPublishReady(stream: SensorStreamKind) -> Bool {
+    private func generationNeedingReadiness(for stream: SensorStreamKind) -> Int? {
         readinessLock.lock()
         defer { readinessLock.unlock() }
-        guard readinessGeneration != nil else { return false }
-        return streamsReportedReady.insert(stream).inserted
+        guard let readinessGeneration, streamsReportedReady.insert(stream).inserted else { return nil }
+        return readinessGeneration
     }
 
     private func updateReadinessTracking(for event: BluetoothLifecycleEvent) {
