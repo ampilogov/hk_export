@@ -1,188 +1,228 @@
 import AVFoundation
 import Combine
-import CoreBluetooth
 import CoreLocation
-import Dispatch
-import HealthKit
-import SwiftUI
 import UIKit
 import UserNotifications
 
-/// Handles the lay‑then‑stand orthostatic HRV test, capturing sensor data and publishing results.
-class OrthostaticHRV: NSObject {
-    enum FinishReason { case user, timer }
+/// A nil stage is the undo countdown. No markers or prompts are produced until it expires.
+struct OrthostaticProtocol {
+    static let countdown: TimeInterval = 10
+    static let standingConfirmationTimeout: TimeInterval = 5 * 60
 
-    enum Completion {
-        case completed([HRVStage: StageMetrics])
-        case discardedShortRecording
+    let warmup: TimeInterval
+    let laying: TimeInterval
+    let standing: TimeInterval
+    private(set) var stage: HRVStage?
+    private(set) var deadline: Date?
+
+    init(warmup: TimeInterval, laying: TimeInterval, standing: TimeInterval, now: Date = Date()) {
+        self.warmup = warmup
+        self.laying = laying
+        self.standing = standing
+        deadline = now.addingTimeInterval(Self.countdown)
     }
 
-    enum Stage { case preLaying, laying, waitingForStanding, standing, cooldown, done }
-
-    private let manager: BluetoothManager
-    /// Recorder for raw sensor events.
-    private let recorder = SensorBagRecorder()
-    private let warmupDuration: TimeInterval
-    private let cooldownDuration: TimeInterval = 2
-    private let layingDuration: TimeInterval
-    private let standingDuration: TimeInterval
-    private let locationManager = CLLocationManager()
-    private var recordedLocation: LocationSample?
-    private var timerSource: DispatchSourceTimer?
-    private let timerQueue = DispatchQueue(label: "OrthostaticHRV.timer")
-    private var isFinished = false
-    private(set) var finishReason: FinishReason?
-
-    private var stage: Stage = .preLaying
-    private let stageSubject = PassthroughSubject<Stage, Never>()
-    var stagePublisher: AnyPublisher<Stage, Never> { stageSubject.eraseToAnyPublisher() }
-
-    private let completionSubject = PassthroughSubject<Completion, Never>()
-    var completionPublisher: AnyPublisher<Completion, Never> {
-        completionSubject.eraseToAnyPublisher()
-    }
-
-    private static let minimumManualRecordingDuration: TimeInterval = 10
-    private var startedAt: Date?
-
-    static func shouldDiscard(reason: FinishReason, elapsed: TimeInterval) -> Bool {
-        guard case .user = reason else { return false }
-        return elapsed < minimumManualRecordingDuration
-    }
-
-    init(
-        manager: BluetoothManager, warmupDuration: TimeInterval, layingDuration: TimeInterval,
-        standingDuration: TimeInterval
-    ) {
-        self.manager = manager
-        self.warmupDuration = warmupDuration
-        self.layingDuration = layingDuration
-        self.standingDuration = standingDuration
-        super.init()
-        locationManager.delegate = self
-    }
-
-    /// Starts the test; automatically transitions from laying to standing, then finishes.
-    func start() {
-        startedAt = Date()
-        CustomLogger.log(
-            "Starting Orthostatic HRV test: warmup for \(warmupDuration) seconds, laying for \(layingDuration) seconds, standing for \(standingDuration) seconds, cooldown for \(cooldownDuration) seconds"
-        )
-        recorder.start(with: manager)
-        locationManager.requestWhenInUseAuthorization()
-        locationManager.requestLocation()
-
-        stage = .preLaying
-        stageSubject.send(.preLaying)
-        recorder.markHRVProtocolStage(.preLaying)
-        timerSource = DispatchSource.makeTimerSource(queue: timerQueue)
-        timerSource?.schedule(deadline: .now() + warmupDuration, leeway: .milliseconds(50))
-        timerSource?.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            // End of pre-laying stage
-            self.stage = .laying
-            self.stageSubject.send(.laying)
-            self.recorder.markHRVProtocolStage(.laying)
-            self.timerSource?.schedule(
-                deadline: .now() + self.layingDuration, leeway: .milliseconds(50))
-            self.timerSource?.setEventHandler { [weak self] in
-                guard let self = self else { return }
-                // End of laying stage
-                self.stage = .waitingForStanding
-                self.stageSubject.send(.waitingForStanding)
-                self.recorder.markHRVProtocolStage(.waitingForStanding)
-            }
-        }
-        timerSource?.resume()
-    }
-
-    /// Cancels the test as a user stop.
-    func cancel() {
-        timerSource?.cancel()
-        finish(reason: .user)
-    }
-
-    /// Starts the standing phase after user confirmation.
-    func startStanding() {
-        // End of waiting-for-standing stage
-        stage = .standing
-        stageSubject.send(.standing)
-        recorder.markHRVProtocolStage(.standing)
-        timerSource?.schedule(deadline: .now() + standingDuration, leeway: .milliseconds(50))
-        timerSource?.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            // End of standing stage
-            self.stage = .cooldown
-            self.stageSubject.send(.cooldown)
-            self.recorder.markHRVProtocolStage(.cooldown)
-            self.timerSource?.schedule(
-                deadline: .now() + self.cooldownDuration, leeway: .milliseconds(50))
-            self.timerSource?.setEventHandler { [weak self] in
-                guard let self = self else { return }
-                self.finish(reason: .timer)
-            }
-        }
-    }
-
-    private func finish(reason: FinishReason) {
-        self.timerSource?.cancel()
-        guard !isFinished else { return }
-        isFinished = true
-        finishReason = reason
-        timerSource?.cancel()
-
-        stage = .done
-        stageSubject.send(.done)
-        recorder.markHRVProtocolStage(.done)
-        if let loc = recordedLocation {
-            recorder.recordLocation(loc)
+    mutating func advance(at now: Date, confirmStanding: Bool = false) -> HRVStage? {
+        if confirmStanding {
+            guard stage == .waitingForStanding else { return nil }
+        } else {
+            guard let deadline, now >= deadline else { return nil }
         }
 
-        let bag = recorder.stop()
-        let elapsed = startedAt.map { Date().timeIntervalSince($0) } ?? 0
-        startedAt = nil
-        if Self.shouldDiscard(reason: reason, elapsed: elapsed) {
-            CustomLogger.log(
-                "Discarded orthostatic recording stopped after "
-                    + String(format: "%.1f seconds", elapsed)
-            )
-            completionSubject.send(.discardedShortRecording)
-            return
+        switch stage {
+        case nil:
+            stage = .preLaying
+            deadline = now.addingTimeInterval(warmup)
+        case .preLaying:
+            stage = .laying
+            deadline = now.addingTimeInterval(laying)
+        case .laying:
+            stage = .waitingForStanding
+            deadline = now.addingTimeInterval(standing == 0 ? 0 : Self.standingConfirmationTimeout)
+        case .waitingForStanding:
+            // A tap after the deadline must also time out if iOS delayed the timer.
+            if standing > 0, let deadline, now >= deadline { return cancel() }
+            stage = .standing
+            deadline = now.addingTimeInterval(standing)
+        case .standing:
+            stage = .cooldown
+            deadline = now.addingTimeInterval(2)
+        case .cooldown:
+            stage = .done
+            deadline = nil
+        case .done, .cancelled:
+            return nil
         }
-        do {
-            let fileURL = try SensorBagPersistence.save(bag, subdir: "orthostatic")
-            CustomLogger.log("Saved orthostatic data to \(fileURL.path)")
-            SensorBagPersistence.importSavedBagToHealthKit(
-                fileURL: fileURL,
-                profile: .orthostatic,
-                deviceName: manager.deviceName
-            ) { result in
-                switch result {
-                case .imported, .alreadyPresent:
-                    CustomLogger.log("Wrote orthostatic data to HK")
-                case .noData:
-                    CustomLogger.log("Orthostatic bag had no HK-importable HR/RR data")
-                case .failed(let message):
-                    CustomLogger.log("[SensorBag][HK] Orthostatic import failed for \(fileURL.lastPathComponent): \(message)")
-                }
-            }
-        } catch {
-            CustomLogger.log("Failed to save orthostatic data: \(error)")
-        }
-        let metrics = processSensorDataBag(bag)
-        completionSubject.send(.completed(metrics))
+        return stage
     }
 
-    // Stage-specific filtering is performed locally as required.
+    mutating func cancel() -> HRVStage? {
+        guard stage != .done, stage != .cancelled else { return nil }
+        let started = stage != nil
+        deadline = nil
+        stage = .cancelled
+        return started ? .cancelled : nil
+    }
 }
 
-extension OrthostaticHRV: CLLocationManagerDelegate {
+/// Main-run-loop guidance for one annotation. The continuous recorder owns
+/// capture, storage, uploads and HealthKit throughout the protocol.
+final class OrthostaticHRV: NSObject, ObservableObject, CLLocationManagerDelegate, AVSpeechSynthesizerDelegate {
+    typealias MarkStage = (HRVStage, Date, LocationSample?) -> [HRVStage: StageMetrics]?
+
+    @Published private(set) var test: OrthostaticProtocol?
+    @Published private(set) var metrics: [HRVStage: StageMetrics]?
+    @Published private(set) var notice: String?
+
+    private var markStage: MarkStage?
+    private var timer: Timer?
+    private var standReminder: Timer?
+    private lazy var speech = AVSpeechSynthesizer()
+    private let notificationID = "OrthostaticStandNotification0"
+    private var locationManager: CLLocationManager?
+    private var location: LocationSample?
+
+    func start(_ newTest: OrthostaticProtocol, markStage: @escaping MarkStage) {
+        guard test == nil else { return }
+        notice = nil
+        self.markStage = markStage
+        test = newTest
+        scheduleNextStage()
+    }
+
+    func startStanding() {
+        guard test?.stage == .waitingForStanding else { return }
+        advance(confirmStanding: true)
+    }
+
+    func cancel(interrupted: Bool = false) {
+        guard var current = test else { return }
+        if let stage = current.cancel() {
+            _ = markStage?(stage, Date(), nil)
+        }
+        notice = interrupted ? "Orthostatic test interrupted." : "Orthostatic test cancelled."
+        finish()
+    }
+
+    private func scheduleNextStage() {
+        timer?.invalidate()
+        guard let deadline = test?.deadline else { return }
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            self?.advance()
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func advance(confirmStanding: Bool = false) {
+        let now = Date()
+        guard var current = test else { return }
+        guard let stage = current.advance(at: now, confirmStanding: confirmStanding) else {
+            scheduleNextStage()
+            return
+        }
+        test = current
+        let result = markStage?(stage, now, stage == .done ? location : nil)
+        switch stage {
+        case .preLaying:
+            metrics = nil
+            let manager = CLLocationManager()
+            locationManager = manager
+            manager.delegate = self
+            manager.requestWhenInUseAuthorization()
+            manager.requestLocation()
+        case .waitingForStanding:
+            if current.standing > 0 { notifyReadyToStand() }
+        case .standing:
+            stopStandReminders()
+        case .done:
+            metrics = result
+            if result?[.laying] == nil || result?[.standing] == nil {
+                notice = "Test marked. Too few RR intervals for a comparison."
+            }
+            finish()
+            return
+        case .cancelled:
+            notice = "Test cancelled because standing was not confirmed within five minutes."
+            finish()
+            return
+        case .laying, .cooldown:
+            break
+        }
+        scheduleNextStage()
+    }
+
+    private func finish() {
+        timer?.invalidate()
+        timer = nil
+        stopStandReminders()
+        locationManager?.delegate = nil
+        locationManager = nil
+        location = nil
+        markStage = nil
+        test = nil
+    }
+
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let last = locations.last else { return }
-        recordedLocation = LocationSample(location: last)
+        guard manager === locationManager, let last = locations.last else { return }
+        location = LocationSample(location: last)
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        CustomLogger.log("Location manager failed: \(error)")
+        CustomLogger.log("[HRV] Location unavailable: \(error.localizedDescription)")
+    }
+
+    private func notifyReadyToStand() {
+        let content = UNMutableNotificationContent()
+        content.title = "Time to Stand Up"
+        content.body = "Please stand now for your HRV measurement."
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: notificationID, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error { CustomLogger.log("[HRV] Stand reminder failed: \(error)") }
+        }
+
+        let utterance = AVSpeechUtterance(string: content.body)
+        utterance.pitchMultiplier = 1.1
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, options: [.duckOthers])
+            try session.setActive(true)
+        } catch {
+            CustomLogger.log("[HRV] Audio session error: \(error)")
+        }
+        speech.delegate = self
+        speech.speak(utterance)
+        let impact = UIImpactFeedbackGenerator(style: .heavy)
+        impact.impactOccurred()
+        standReminder = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            impact.impactOccurred()
+        }
+    }
+
+    private func stopStandReminders() {
+        guard standReminder != nil else { return }
+        standReminder?.invalidate()
+        standReminder = nil
+        speech.stopSpeaking(at: .immediate)
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [notificationID])
+        center.removeDeliveredNotifications(withIdentifiers: [notificationID])
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        releaseAudioSession()
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        releaseAudioSession()
+    }
+
+    private func releaseAudioSession() {
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        } catch {
+            CustomLogger.log("[HRV] Audio session deactivation error: \(error)")
+        }
     }
 }

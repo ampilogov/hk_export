@@ -98,7 +98,19 @@ struct RecordingStreamRecovery {
     }
 }
 
-/// Handles periodic recording of raw sensor data and updates a Live Activity
+/// One retry schedule for the backlog. New files can still use the write-only path.
+struct HealthKitImportBackoff {
+    private(set) var until = Date.distantPast
+    private var delay: TimeInterval = 60
+
+    mutating func failed(at now: Date) {
+        guard now >= until else { return }
+        until = now.addingTimeInterval(delay)
+        delay = min(delay * 2, 15 * 60)
+    }
+}
+
+/// Continuously records raw sensor data and updates a Live Activity
 /// with the latest reception timestamps for RR/ECG/ACC streams.
 final class ContinuousRecorder: ObservableObject {
     struct RecordingAttention: Identifiable {
@@ -106,27 +118,30 @@ final class ContinuousRecorder: ObservableObject {
         let title: String
         let message: String
         let offersWriteRetry: Bool
-        let endedRecording: Bool
         let interruptedSessionID: UUID?
 
         init(
             title: String,
             message: String,
             offersWriteRetry: Bool,
-            endedRecording: Bool,
             interruptedSessionID: UUID? = nil
         ) {
             self.title = title
             self.message = message
             self.offersWriteRetry = offersWriteRetry
-            self.endedRecording = endedRecording
             self.interruptedSessionID = interruptedSessionID
         }
     }
 
+    typealias HealthKitWriter = (
+        SensorBagPersistence.ImportSource, String?, SensorBagPersistence.ImportMode,
+        @escaping (SensorBagPersistence.ImportResult) -> Void
+    ) -> Void
+
     private struct PendingHealthKitImport {
-        let fileURL: URL
+        let source: SensorBagPersistence.ImportSource
         let deviceName: String?
+        var mode: SensorBagPersistence.ImportMode
     }
 
     private struct PendingBatch {
@@ -177,22 +192,35 @@ final class ContinuousRecorder: ObservableObject {
         qos: .utility
     )
     private var subscriptions = Set<AnyCancellable>()
-    /// Drives switching between write-on and write-off windows
-    private var sessionTimer: Timer?
+    static let fileInterval: TimeInterval = 5 * 60
+    private static let checkpointInterval: TimeInterval = 15
+    private let files: ContinuousBagFiles
+    private let healthKitWriter: HealthKitWriter
+    private var nextRotation = Date.distantFuture
+    private var nextCheckpoint = Date.distantFuture
+    private var healthKitWakeup: Timer?
+    private var healthKitBackoff = HealthKitImportBackoff()
+    enum LyingRRStatus: String {
+        case checkpointing = "Saving test checkpoint…"
+        case saving = "Saving lying RR to HealthKit…"
+        case empty = "No lying RR intervals received."
+        case pending = "Lying RR pending. Retrying HealthKit."
+        case ready = "Lying RR ready in HealthKit"
+    }
+    @Published private(set) var lyingRRStatus: LyingRRStatus?
     private var staleTimer: Timer?
     private var activity: Activity<ContinuousRecordingAttributes>?
     private var activityStateTask: Task<Void, Never>?
-    private var isRunning = false
-    private var isWriteWindow = false
-    private var durationSeconds = 0
-    private var intervalSeconds = 0
-    private var captureStart: Date?
+    @Published private(set) var captureStart: Date?
+    @Published private(set) var waitingToResume = false
+    var isRunning: Bool { captureStart != nil }
+    let orthostatic = OrthostaticHRV()
+
     private var lastLiveActivityUpdateAt: Date?
     private var activeRecordingID: UUID?
     private var healthKitImports: [PendingHealthKitImport] = []
     private var healthKitImportInFlight = false
     private var ingestionState = IngestionState()
-    private var discardBufferedEventsAtNextWindowStart = false
     private var lastWatchdogRefreshAt: Date?
     private var lastWatchdogRR: Date?
     private var lastWatchdogECG: Date?
@@ -210,8 +238,14 @@ final class ContinuousRecorder: ObservableObject {
     @Published private(set) var attention: RecordingAttention?
     @Published private(set) var interruptionMessage: String?
 
-    init(manager: BluetoothManager) {
+    init(
+        manager: BluetoothManager,
+        files: ContinuousBagFiles = ContinuousBagFiles(documents: .documentsDirectory),
+        healthKitWriter: @escaping HealthKitWriter = SensorBagPersistence.importRecording
+    ) {
         self.manager = manager
+        self.files = files
+        self.healthKitWriter = healthKitWriter
         if let interrupted = RecordingSessionJournal.interruptedSessionForCurrentProcess() {
             let savedDescription = interrupted.lastSavedFileName.map {
                 " The last completed file was \($0)."
@@ -221,43 +255,91 @@ final class ContinuousRecorder: ObservableObject {
                 message:
                     "A recording started at \(interrupted.startedAt.formatted()) did not stop normally."
                     + savedDescription
-                    + " The unfinished in-memory window may be incomplete.",
+                    + " The app will recover the last checkpoint. The newest samples may be missing.",
                 offersWriteRetry: false,
-                endedRecording: true,
                 interruptedSessionID: interrupted.sessionID
             )
             watchdog.cancelObsoleteAlert()
         }
     }
 
-    /// Start continuous capture; timers only control batch writes.
-    func start(durationSeconds: Int, intervalSeconds: Int) {
+    /// Only a previous explicit Start opts this particular sensor into resume.
+    /// A normal reconnect while the process is alive already has a running writer.
+    func resumeIfRequested() {
+        guard !isRunning, !waitingToResume, !manager.isConnected, !manager.connectionState.wantsConnection,
+              let id = UserDefaults.standard.string(forKey: UserDefaultsKeys.CONTINUOUS_RECORDING_DEVICE),
+              let device = manager.rememberedDevices.first(where: { $0.id == id })
+        else { return }
+
+        // A packet can arrive before the manager announces stream readiness.
+        // Arm the same writer we will keep for the entire session.
+        waitingToResume = true
+        prepareIngestion()
+        manager.connect(to: device)
+    }
+
+    func start() {
+        guard !isRunning, !waitingToResume, manager.isConnected else { return }
         guard retainedBatches.isEmpty else {
             attention = RecordingAttention(
                 title: "Unsaved recording data",
                 message:
                     "Retry saving the retained recording batches before starting another session.",
-                offersWriteRetry: true,
-                endedRecording: true
+                offersWriteRetry: true
             )
             return
         }
-        self.durationSeconds = durationSeconds
-        self.intervalSeconds = intervalSeconds
-        guard !isRunning else {
-            // If already running, just reschedule windows with new timings
-            rescheduleWindows()
-            return
-        }
-        isRunning = true
+        let defaults = UserDefaults.standard
+        defaults.set(
+            defaults.string(forKey: UserDefaultsKeys.LAST_HRV_DEVICE),
+            forKey: UserDefaultsKeys.CONTINUOUS_RECORDING_DEVICE
+        )
+        prepareIngestion()
         beginContinuousCapture()
-        startWriteWindow()
     }
 
-    /// Stop timers and continuous capture. Optionally flush current write window.
+    var canStartOrthostaticTest: Bool {
+        isRunning && manager.isReadyForRecording && interruptionMessage == nil && orthostatic.test == nil
+    }
+
+    func startOrthostaticTest(
+        _ test: OrthostaticProtocol, graph: RRIntervalGraphModel, onStart: @escaping () -> Void = {}
+    ) {
+        guard canStartOrthostaticTest else { return }
+        orthostatic.start(test) { [weak self] stage, date, location in
+            guard let self, self.isRunning else { return nil }
+            self.manager.drainPendingSensorEvents()
+            let result = self.ingestionQueue.sync {
+                self.recorder.transition(to: stage, at: date, location: location)
+            }
+            // Only a committed test triggers the wide HealthKit export.
+            if stage == .preLaying { onStart() }
+            if stage == .waitingForStanding {
+                // Allow one file interval from the stand prompt to import the lying series.
+                // Extending it on retries can't prevent a newer Apple Watch series.
+                SensorBagPersistence.resumeOrdinaryRRAt = date.addingTimeInterval(Self.fileInterval)
+                self.lyingRRStatus = .checkpointing
+                self.checkpoint(at: date)
+            }
+            if let closed = result.closed {
+                self.persistClosedBag(closed, at: date)
+            }
+            graph.markStageChange(at: date)
+            return result.metrics
+        }
+    }
+
     func stop() {
-        guard isRunning else { return }
+        SensorBagPersistence.resumeOrdinaryRRAt = nil
+        lyingRRStatus = nil
+        startNextHealthKitImportIfNeeded()
+        UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.CONTINUOUS_RECORDING_DEVICE)
         guard let recordingID = activeRecordingID else { return }
+        if waitingToResume {
+            manager.disconnect()
+            waitingToResume = false
+        }
+        orthostatic.cancel()
         manager.drainPendingSensorEvents()
         let finalSnapshot = drainIngestion()
         closeInterruptionForStop(at: Date())
@@ -265,15 +347,7 @@ final class ContinuousRecorder: ObservableObject {
         if let finalSnapshot {
             applyIngestionSnapshot(finalSnapshot, requireRunning: false)
         }
-        isRunning = false
-        sessionTimer?.invalidate()
-        sessionTimer = nil
-        staleTimer?.invalidate()
-        staleTimer = nil
-        // If we are in an active write window, flush what's collected.
-        if isWriteWindow {
-            flushCurrentBatch()
-        }
+        flushCurrentBatch()
         sessionsAwaitingFinalization.insert(recordingID)
         watchdog.stop(sessionID: recordingID, clearJournal: false)
         endContinuousCapture()
@@ -324,9 +398,21 @@ final class ContinuousRecorder: ObservableObject {
     }
 
     // MARK: - Continuous capture lifecycle
+    private func prepareIngestion() {
+        let recordingID = UUID()
+        activeRecordingID = recordingID
+        recorder.reset()
+        resetIngestion(for: recordingID)
+        subscribe(recordingID: recordingID)
+    }
+
     private func beginContinuousCapture() {
+        guard let recordingID = activeRecordingID else { return }
         let start = Date()
         captureStart = start
+        waitingToResume = false
+        nextRotation = start.addingTimeInterval(Self.fileInterval)
+        nextCheckpoint = start.addingTimeInterval(Self.checkpointInterval)
         lastRR = nil
         lastECG = nil
         lastACC = nil
@@ -339,23 +425,16 @@ final class ContinuousRecorder: ObservableObject {
         streamRecovery = RecordingStreamRecovery()
         interruptionMessage = nil
         interruptionNotifier.cancelAll()
-        let recordingID = UUID()
-        activeRecordingID = recordingID
         CustomLogger.log(
             "[Continuous][Started] session=\(recordingID.uuidString) "
-                + "window=\(durationSeconds)s interval=\(intervalSeconds)s "
+                + "fileInterval=\(Int(Self.fileInterval))s "
                 + "watchdog=\(Int(watchdog.delay))s"
         )
-        recorder.reset()
-        resetIngestion(for: recordingID)
-        discardBufferedEventsAtNextWindowStart = false
-        subscribe(recordingID: recordingID)
         watchdog.start(sessionID: recordingID, startedAt: start) { [weak self] message in
             self?.attention = RecordingAttention(
                 title: "Recording alerts unavailable",
                 message: message,
-                offersWriteRetry: false,
-                endedRecording: false
+                offersWriteRetry: false
             )
         }
         startLiveActivityIfNeeded()
@@ -363,28 +442,34 @@ final class ContinuousRecorder: ObservableObject {
     }
 
     private func endContinuousCapture() {
+        staleTimer?.invalidate()
+        staleTimer = nil
         subscriptions.removeAll()
         interruptionNotifier.cancelAll()
         activeInterruption = nil
         interruptionMessage = nil
         endLiveActivity()
         activeRecordingID = nil
+        captureStart = nil
     }
 
     private func startStaleTimer() {
         staleTimer?.invalidate()
-        staleTimer = Timer.scheduledTimer(
-            withTimeInterval: Self.recordingHealthRefreshInterval,
-            repeats: true
-        ) { _ in
-            self.checkStaleness()
+        let timer = Timer(timeInterval: Self.recordingHealthRefreshInterval, repeats: true) { [weak self] _ in
+            self?.checkStaleness()
         }
+        staleTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func checkStaleness() {
+    func checkStaleness(at now: Date = Date()) {
         guard isRunning, let captureStart, let snapshot = drainIngestion() else { return }
-        applyIngestionSnapshot(snapshot)
-        let now = Date()
+        applyIngestionSnapshot(snapshot, at: now)
+        if now >= nextRotation, orthostatic.test?.stage == nil {
+            flushCurrentBatch()
+        } else if now >= nextCheckpoint {
+            checkpoint(at: now)
+        }
         let lastReceived: [(SensorStreamKind, Date?)] = [
             (.hr, snapshot.lastRR),
             (.ecg, snapshot.lastECG),
@@ -392,6 +477,7 @@ final class ContinuousRecorder: ObservableObject {
         ]
         let stale = lastReceived.compactMap {
             stream, lastSeen -> (stream: SensorStreamKind, age: TimeInterval)? in
+                guard manager.connectionState.requiredStreams.contains(stream) else { return nil }
                 let age = now.timeIntervalSince(lastSeen ?? captureStart)
                 return age > RecordingStreamRecovery.maximumSampleAge
                     ? (stream, age) : nil
@@ -471,6 +557,7 @@ final class ContinuousRecorder: ObservableObject {
             return
         }
         let safeReason = reason.replacingOccurrences(of: "\n", with: " ")
+        orthostatic.cancel(interrupted: true)
         interruptionMessage = safeReason
         activeInterruption = ActiveInterruption(
             missingSince: estimatedStart,
@@ -482,9 +569,7 @@ final class ContinuousRecorder: ObservableObject {
                 at: date
             )
         }
-        if isWriteWindow {
-            flushCurrentBatch()
-        }
+        flushCurrentBatch()
         interruptionNotifier.begin(
             sessionID: recordingID,
             reason: safeReason,
@@ -493,8 +578,7 @@ final class ContinuousRecorder: ObservableObject {
             self?.attention = RecordingAttention(
                 title: "Recording alert failed",
                 message: message,
-                offersWriteRetry: false,
-                endedRecording: false
+                offersWriteRetry: false
             )
         }
         CustomLogger.log("[Continuous][Interrupted] \(safeReason)")
@@ -559,10 +643,14 @@ final class ContinuousRecorder: ObservableObject {
             }
             .store(in: &subscriptions)
 
+        // BluetoothManager publishes lifecycle changes on the main queue.
         manager.lifecyclePublisher
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] event in
-                self?.handleLifecycleEvent(event)
+                guard let self, self.activeRecordingID == recordingID else { return }
+                if self.waitingToResume, case .connected = event {
+                    self.beginContinuousCapture()
+                }
+                self.handleLifecycleEvent(event)
             }
             .store(in: &subscriptions)
     }
@@ -617,6 +705,7 @@ final class ContinuousRecorder: ObservableObject {
 
     private func applyIngestionSnapshot(
         _ snapshot: IngestionSnapshot,
+        at now: Date = Date(),
         requireRunning: Bool = true
     ) {
         guard activeRecordingID == snapshot.recordingID else { return }
@@ -627,7 +716,6 @@ final class ContinuousRecorder: ObservableObject {
         lastACC = snapshot.lastACC
 
         if snapshot.lastRR != nil || snapshot.lastECG != nil || snapshot.lastACC != nil {
-            let now = Date()
             updateRecordingHealth(snapshot: snapshot, at: now)
             updateLiveActivityIfDue(at: now)
         }
@@ -637,17 +725,16 @@ final class ContinuousRecorder: ObservableObject {
         snapshot: IngestionSnapshot,
         at now: Date
     ) {
-        guard
-            isRunning, manager.isReadyForRecording,
-            let rr = snapshot.lastRR,
-            let ecg = snapshot.lastECG,
-            let acc = snapshot.lastACC,
-            now.timeIntervalSince(rr) <= RecordingStreamRecovery.maximumSampleAge,
-            now.timeIntervalSince(ecg) <= RecordingStreamRecovery.maximumSampleAge,
-            now.timeIntervalSince(acc) <= RecordingStreamRecovery.maximumSampleAge
-        else {
-            return
-        }
+        guard isRunning, manager.isReadyForRecording else { return }
+        let streams: [(SensorStreamKind, Date?, Date?)] = [
+            (.hr, snapshot.lastRR, lastWatchdogRR),
+            (.ecg, snapshot.lastECG, lastWatchdogECG),
+            (.acc, snapshot.lastACC, lastWatchdogACC),
+        ].filter { manager.connectionState.requiredStreams.contains($0.0) }
+        guard !streams.isEmpty, streams.allSatisfy({ _, date, _ in
+            guard let date else { return false }
+            return now.timeIntervalSince(date) <= RecordingStreamRecovery.maximumSampleAge
+        }) else { return }
 
         resolveInterruption(at: now)
         if let lastWatchdogRefreshAt,
@@ -657,88 +744,69 @@ final class ContinuousRecorder: ObservableObject {
             return
         }
 
-        if let previousRR = lastWatchdogRR,
-            let previousECG = lastWatchdogECG,
-            let previousACC = lastWatchdogACC,
-            (rr <= previousRR || ecg <= previousECG || acc <= previousACC)
-        {
-            return
-        }
+        guard streams.allSatisfy({ _, date, previous in
+            guard let date else { return false }
+            return date > (previous ?? .distantPast)
+        }) else { return }
 
         lastWatchdogRefreshAt = now
-        lastWatchdogRR = rr
-        lastWatchdogECG = ecg
-        lastWatchdogACC = acc
+        lastWatchdogRR = snapshot.lastRR
+        lastWatchdogECG = snapshot.lastECG
+        lastWatchdogACC = snapshot.lastACC
         watchdog.refresh(sessionID: snapshot.recordingID)
     }
 
-    // MARK: - Write window scheduling
-    private func rescheduleWindows() {
-        guard isRunning else { return }
-        sessionTimer?.invalidate()
-        // Restart from beginning of a write window using current timings
-        startWriteWindow()
-    }
+    // MARK: - File rotation and persistence
 
-    private func startWriteWindow() {
-        isWriteWindow = true
-        if discardBufferedEventsAtNextWindowStart {
-            // Put the reset in the same ordering domain as incoming packets so
-            // a packet cannot race across the start of the requested window.
-            ingestionQueue.sync {
-                recorder.reset()
+    private func checkpoint(at now: Date) {
+        nextCheckpoint = now.addingTimeInterval(Self.checkpointInterval)
+        let publishLying = lyingRRStatus == .checkpointing
+        let bag = ingestionQueue.sync { recorder.currentBag() }
+        fileWriteQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                try self.files.checkpoint(bag)
+                // Recovery needs the stand marker to reconstruct the same HealthKit sync key.
+                // A failed checkpoint leaves publication pending for the next successful save.
+                if publishLying, let window = SensorBagPersistence.LyingWindow(bag.snapshot) {
+                    DispatchQueue.main.async {
+                        guard self.lyingRRStatus == .checkpointing, self.isCurrentPrompt(window) else { return }
+                        self.enqueueHealthKitImport(.lying(window), deviceName: self.manager.deviceName, mode: .newFile)
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.reportFileError("Recording checkpoint failed", error: error)
+                }
             }
-            discardBufferedEventsAtNextWindowStart = false
-        }
-        sessionTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(durationSeconds), repeats: false) { [weak self] _ in
-            self?.endWriteWindow()
         }
     }
 
-    private func endWriteWindow() {
-        isWriteWindow = false
-        flushCurrentBatch()
-        let off = max(0, intervalSeconds - durationSeconds)
-        discardBufferedEventsAtNextWindowStart = off > 0
-        if off == 0 {
-            // Continuous mode has no off-window. Mark the new bag active in
-            // this same run-loop turn so Stop cannot skip its final contents.
-            startWriteWindow()
-            return
-        }
-        sessionTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(off), repeats: false) { [weak self] _ in
-            self?.startWriteWindow()
-        }
+    private func reportFileError(_ title: String, error: Error) {
+        CustomLogger.log("[Continuous] \(title): \(error.localizedDescription)")
+        attention = RecordingAttention(title: title, message: error.localizedDescription, offersWriteRetry: false)
     }
 
     private func flushCurrentBatch() {
-        guard let recordingID = activeRecordingID else { return }
-        // Rotate the bag on the ingestion queue. Every packet accepted before
-        // this boundary lands in this file; every later packet lands in the
-        // next one.
-        let bag = ingestionQueue.sync {
-            recorder.takeAndReset()
-        }
-        guard !bag.isEmpty else { return }
-        enqueuePersistence(
-            PendingBatch(
-                recordingID: recordingID,
-                bag: bag,
-                deviceName: manager.deviceName
-            ))
+        let bag = ingestionQueue.sync { recorder.takeAndReset() }
+        persistClosedBag(bag, at: Date())
+    }
+
+    private func persistClosedBag(_ bag: SensorBag, at date: Date) {
+        nextRotation = date.addingTimeInterval(Self.fileInterval)
+        nextCheckpoint = date.addingTimeInterval(Self.checkpointInterval)
+        guard let recordingID = activeRecordingID, !bag.isEmpty else { return }
+        enqueuePersistence(PendingBatch(recordingID: recordingID, bag: bag, deviceName: manager.deviceName))
     }
 
     private func enqueuePersistence(_ batch: PendingBatch) {
         pendingWriteCounts[batch.recordingID, default: 0] += 1
         let finalizationTask = beginFileFinalizationTask()
 
-        fileWriteQueue.async { [weak self] in
+        fileWriteQueue.async { [weak self, files] in
             let result: Result<PersistedBatch, Error>
             do {
-                let fileURL = try SensorBagPersistence.save(
-                    batch.bag,
-                    subdir: "continuous"
-                )
+                let fileURL = try files.finalize(batch.bag)
                 var queued = false
                 let queueError: String?
                 do {
@@ -809,10 +877,7 @@ final class ContinuousRecorder: ObservableObject {
                     )
                 }
             }
-            enqueueHealthKitImport(
-                fileURL: fileURL,
-                deviceName: batch.deviceName
-            )
+            enqueueHealthKitImport(.file(fileURL), deviceName: batch.deviceName, mode: .newFile)
         case .failure(let error):
             retainedBatches.append(batch)
             sessionsAwaitingFinalization.insert(batch.recordingID)
@@ -832,8 +897,7 @@ final class ContinuousRecorder: ObservableObject {
             attention = RecordingAttention(
                 title: "Recording save failed",
                 message: message,
-                offersWriteRetry: true,
-                endedRecording: endedCurrentRecording
+                offersWriteRetry: true
             )
         }
 
@@ -845,22 +909,17 @@ final class ContinuousRecorder: ObservableObject {
         attention = RecordingAttention(
             title: "Recording upload pending",
             message: message,
-            offersWriteRetry: false,
-            endedRecording: false
+            offersWriteRetry: false
         )
     }
 
     private func stopAfterPersistenceFailure(recordingID: UUID) -> Bool {
         guard activeRecordingID == recordingID, isRunning else { return false }
+        UserDefaults.standard.removeObject(forKey: UserDefaultsKeys.CONTINUOUS_RECORDING_DEVICE)
+        orthostatic.cancel(interrupted: true)
         manager.drainPendingSensorEvents()
         _ = drainIngestion()
         subscriptions.removeAll()
-        isRunning = false
-        isWriteWindow = false
-        sessionTimer?.invalidate()
-        sessionTimer = nil
-        staleTimer?.invalidate()
-        staleTimer = nil
 
         let currentBag = ingestionQueue.sync {
             recorder.takeAndReset()
@@ -904,33 +963,136 @@ final class ContinuousRecorder: ObservableObject {
         return token
     }
 
-    private func enqueueHealthKitImport(fileURL: URL, deviceName: String?) {
-        healthKitImports.append(
-            PendingHealthKitImport(
-                fileURL: fileURL,
-                deviceName: deviceName
-            ))
+    /// Called once at app launch, before any new file work is submitted.
+    func recoverPendingFiles() {
+        fileWriteQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                let report: (URL, Error) -> Void = { url, error in
+                    DispatchQueue.main.async {
+                        self.reportFileError("Could not recover \(url.lastPathComponent)", error: error)
+                    }
+                }
+                for url in try self.files.recover(onError: report) {
+                    let events: [SensorEvent]
+                    do {
+                        events = try SensorBagPersistence.decodeEventsFromBinary(Data(contentsOf: url))
+                    } catch {
+                        report(url, error)
+                        continue
+                    }
+                    let window = ContinuousBagFiles.isTestFile(url) ? SensorBagPersistence.LyingWindow(events) : nil
+                    DispatchQueue.main.async {
+                        if let window, self.isCurrentPrompt(window) {
+                            self.enqueueHealthKitImport(.lying(window), deviceName: nil, mode: .recovery)
+                        }
+                        self.enqueueHealthKitImport(.file(url), deviceName: nil, mode: .recovery)
+                    }
+                    do {
+                        if try ImmediateUploadService.shared.enqueueIfSelected(fileURL: url) {
+                            ImmediateUploadService.shared.resume()
+                        }
+                    } catch {
+                        DispatchQueue.main.async {
+                            self.showImmediateUploadError("Could not queue \(url.lastPathComponent): \(error.localizedDescription)")
+                        }
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.reportFileError("Recording recovery failed", error: error)
+                }
+            }
+        }
+    }
+
+    private func isCurrentPrompt(_ window: SensorBagPersistence.LyingWindow) -> Bool {
+        guard let until = SensorBagPersistence.resumeOrdinaryRRAt, until > Date() else { return false }
+        return abs(until.timeIntervalSince(window.prompt) - Self.fileInterval) < 0.001
+    }
+
+    private func enqueueHealthKitImport(
+        _ source: SensorBagPersistence.ImportSource, deviceName: String?, mode: SensorBagPersistence.ImportMode
+    ) {
+        if case .lying(let window) = source {
+            lyingRRStatus = window.series.beats.isEmpty ? .empty : .saving
+        }
+        healthKitImports.append(PendingHealthKitImport(source: source, deviceName: deviceName, mode: mode))
         startNextHealthKitImportIfNeeded()
     }
 
     private func startNextHealthKitImportIfNeeded() {
-        guard !healthKitImportInFlight, !healthKitImports.isEmpty else { return }
-        healthKitImportInFlight = true
-        let pending = healthKitImports.removeFirst()
+        guard !healthKitImportInFlight else { return }
+        healthKitWakeup?.invalidate()
+        healthKitWakeup = nil
+        let now = Date()
+        let hold = SensorBagPersistence.resumeOrdinaryRRAt ?? .distantPast
+        if now >= hold, lyingRRStatus != nil { lyingRRStatus = nil }
+        // A finished file also covers its lying interval. Discard an obsolete
+        // fast-path request when its hold expires or a new test takes over.
+        healthKitImports.removeAll {
+            if case .lying(let window) = $0.source { return !isCurrentPrompt(window) }
+            return false
+        }
 
-        SensorBagPersistence.importSavedBagToHealthKit(
-            fileURL: pending.fileURL,
-            profile: .continuous,
-            deviceName: pending.deviceName,
-            mode: .newFile
-        ) { [weak self] result in
-            guard let self else { return }
-            if case .failed(let message) = result {
-                CustomLogger.log(
-                    "[SensorBag][HK] Continuous import failed for "
-                        + "\(pending.fileURL.lastPathComponent): \(message)")
+        var wakeAt = now < hold ? hold : .distantFuture
+        var next: Int?
+        for (index, item) in healthKitImports.enumerated() {
+            if item.mode == .recovery, healthKitBackoff.until > now {
+                wakeAt = min(wakeAt, healthKitBackoff.until)
+                continue
             }
+            if case .lying = item.source {
+                next = index
+                break
+            }
+            if now >= hold {
+                next = index
+                break
+            }
+        }
+        guard let next else {
+            guard wakeAt < .distantFuture else { return }
+            let timer = Timer(fire: wakeAt, interval: 0, repeats: false) { [weak self] _ in
+                self?.startNextHealthKitImportIfNeeded()
+            }
+            healthKitWakeup = timer
+            RunLoop.main.add(timer, forMode: .common)
+            return
+        }
+
+        let pending = healthKitImports.remove(at: next)
+        healthKitImportInFlight = true
+        healthKitWriter(pending.source, pending.deviceName, pending.mode) { [weak self] result in
+            guard let self else { return }
             self.healthKitImportInFlight = false
+            if case .lying(let window) = pending.source, self.isCurrentPrompt(window) {
+                switch result {
+                case .imported, .alreadyPresent: self.lyingRRStatus = .ready
+                case .noData: self.lyingRRStatus = .empty
+                case .failed: self.lyingRRStatus = .pending
+                }
+            }
+            if case .failed(let message) = result {
+                CustomLogger.log("[SensorBag][HK] \(message)")
+                self.healthKitBackoff.failed(at: Date())
+                var retry = pending
+                retry.mode = .recovery
+                self.healthKitImports.append(retry)
+            } else {
+                if pending.mode == .recovery { self.healthKitBackoff = HealthKitImportBackoff() }
+                if case .file(let url) = pending.source {
+                    self.fileWriteQueue.async {
+                        do {
+                            try self.files.complete(url)
+                        } catch {
+                            DispatchQueue.main.async {
+                                self.reportFileError("HealthKit completion could not be saved", error: error)
+                            }
+                        }
+                    }
+                }
+            }
             self.startNextHealthKitImportIfNeeded()
         }
     }
@@ -960,8 +1122,7 @@ final class ContinuousRecorder: ObservableObject {
                 self.attention = RecordingAttention(
                     title: "Recording alert failed",
                     message: message,
-                    offersWriteRetry: false,
-                    endedRecording: false
+                    offersWriteRetry: false
                 )
             }
         }
@@ -1071,6 +1232,7 @@ final class ContinuousRecorder: ObservableObject {
     ///   - message: User-provided string to record with the event.
     ///   - timestamp: Timestamp to associate with the event (defaults to now).
     func logCustomEvent(_ message: String, at timestamp: Date = Date()) {
+        guard isRunning else { return }
         ingestionQueue.async { [weak self] in
             self?.recorder.markCustomEvent(message, at: timestamp)
         }

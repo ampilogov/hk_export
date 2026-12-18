@@ -10,8 +10,8 @@
 - Open in Xcode: `open fitness_exporter.xcodeproj`
 - Build (Debug, iOS Simulator):
   - `xcodebuild -scheme fitness_exporter -configuration Debug -destination 'platform=iOS Simulator,name=iPhone 15' build`
-- Run unit tests (if/when a test target exists):
-  - `xcodebuild -scheme fitness_exporterTests -destination 'platform=iOS Simulator,name=iPhone 15' test`
+- Run unit tests on an installed simulator:
+  - `xcodebuild -scheme fitness_exporter -destination 'platform=iOS Simulator,name=iPhone 17' test`
 - Logging: app uses `CustomLogger`. View logs via in‑app Log view or Xcode console.
 
 ## Coding Style & Naming Conventions
@@ -21,10 +21,10 @@
 - Prefer structs and value semantics; keep UI on the main thread (notably in graphs/HRV code).
 
 ## Testing Guidelines
-- Framework: XCTest. Create a test target `fitness_exporterTests` and name files `ThingTests.swift`.
+- Use XCTest in the `fitness_exporterTests` target and name files `ThingTests.swift`.
 - Test names: `test_<behavior>_<condition>()` with Arrange‑Act‑Assert comments where helpful.
-- Focus: exporters (incremental boundaries), Bluetooth parsing, HealthKit query filters. Use dependency injection/mocks.
-- Aim for meaningful coverage of core data paths; snapshot/UI tests are optional.
+- Prioritize subtle logic, regressions, and end-to-end checks of critical workflows such as recording and export.
+- Keep tests concise and deterministic. Reuse fixtures and skip obvious or redundant assertions.
 
 ## Commit & Pull Request Guidelines
 - Commits: imperative mood and scoped prefixes when useful (e.g., `HRVView: Fix warmup duration handling`).

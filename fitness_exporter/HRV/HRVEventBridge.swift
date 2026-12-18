@@ -148,7 +148,12 @@ final class HRVEventBridge: ObservableObject {
         let cutoff = windowEnd.addingTimeInterval(-graphModel.window)
         recentGraphSampleBuffer.removeAll { $0.received < cutoff }
         pendingGraphSamples.removeAll { $0.received < cutoff }
-        recentECGPointBuffer.removeAll { $0.timestamp < cutoff }
+        // ECG points are chronological. Only scan the expired prefix of the
+        // longer history, and avoid copying the buffer when no points expired.
+        if let first = recentECGPointBuffer.first, first.timestamp < cutoff {
+            let expired = recentECGPointBuffer.prefix { $0.timestamp < cutoff }.count
+            recentECGPointBuffer.removeFirst(expired)
+        }
     }
 
     private func schedulePresentationUpdateIfNeeded() {

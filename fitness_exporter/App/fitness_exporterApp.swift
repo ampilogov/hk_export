@@ -5,24 +5,27 @@
 //  Created by Artem Zinchenko on 3/23/24.
 //
 
+import Combine
 import SwiftUI
 import UIKit
-
-struct AppRecordingStatus: Equatable {
-    let startedAt: Date
-    let modeName: String
-}
 
 final class HRVSessionOwner: ObservableObject {
     let manager: BluetoothManager
     let continuousRecorder: ContinuousRecorder
     let eventBridge: HRVEventBridge
+    @Published private(set) var recordingActive = false
 
-    init() {
-        let manager = BluetoothManager()
+    init(manager: BluetoothManager = BluetoothManager()) {
         self.manager = manager
         continuousRecorder = ContinuousRecorder(manager: manager)
         eventBridge = HRVEventBridge(manager: manager)
+        continuousRecorder.$captureStart
+            .combineLatest(continuousRecorder.$waitingToResume)
+            .map { start, waiting in start != nil || waiting }
+            .removeDuplicates()
+            .assign(to: &$recordingActive)
+        continuousRecorder.recoverPendingFiles()
+        continuousRecorder.resumeIfRequested()
     }
 }
 
@@ -41,7 +44,6 @@ struct fitness_exporterApp: App {
 
 struct ContentView: View {
     @State private var isProcessing: Bool = false
-    @State private var activeRecording: AppRecordingStatus?
     @StateObject private var hrvSession = HRVSessionOwner()
 
     private enum Tab: Hashable {
@@ -55,13 +57,7 @@ struct ContentView: View {
                 .tabItem { Label("Treadmill", systemImage: "figure.walk") }
                 .tag(Tab.treadmill)
 
-            HRVView(
-                isProcessing: $isProcessing,
-                activeRecording: $activeRecording,
-                manager: hrvSession.manager,
-                continuousRecorder: hrvSession.continuousRecorder,
-                eventBridge: hrvSession.eventBridge
-            )
+            HRVView(session: hrvSession, isProcessing: isProcessing)
                 .tabItem {
                     Label("HRV", systemImage: "waveform.path.ecg")
                 }
@@ -80,7 +76,7 @@ struct ContentView: View {
                 .tag(Tab.export)
 
             SettingsView(
-                isRecordingActive: activeRecording != nil,
+                isRecordingActive: hrvSession.recordingActive,
                 isAppProcessing: isProcessing
             )
                 .tabItem {

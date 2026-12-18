@@ -1,8 +1,8 @@
-import Combine
 import Foundation
 
 /// Collection of timestamped sensor events.
 final class SensorBag {
+    let id = UUID()
     private var events: [SensorEvent] = []
     private let queue = DispatchQueue(label: "SensorBag.queue")
 
@@ -194,82 +194,92 @@ extension SensorBag {
     }
 }
 
-/// Records events from a manager into a SensorBag.
+/// One writer for the continuous stream and its in-place annotations.
 final class SensorBagRecorder {
-    private var cancellables = Set<AnyCancellable>()
     private let stateLock = NSLock()
     private var bag = SensorBag()
-    private var isRecording = false
-
-    func start(with manager: BluetoothManager) {
-        guard !isRecording else { return }
-        isRecording = true
-        manager.sensorPublisher
-            .sink { [weak self] event in
-                self?.record(event)
-            }
-            .store(in: &cancellables)
-    }
-
-    func stop() -> SensorBag {
-        if isRecording {
-            isRecording = false
-            cancellables.removeAll()
-        }
-        return currentBag()
-    }
+    private var measurement: OrthostaticMeasurement?
 
     func reset() {
         stateLock.lock()
+        defer { stateLock.unlock() }
         bag = SensorBag()
-        stateLock.unlock()
+        measurement = nil
     }
 
-    /// Append one event supplied by an externally managed subscription.
     /// The lock keeps appends ordered with bag swaps at file boundaries.
     func record(_ event: SensorEvent) {
         stateLock.lock()
+        defer { stateLock.unlock() }
         bag.addEvent(event)
-        stateLock.unlock()
+        if case .hrSamples(let samples) = event.data {
+            measurement?.append(samples, receivedAt: event.timestamp)
+        }
     }
 
-    /// Atomically return the current bag and replace it with a fresh one
-    /// without interrupting the recording subscription.
+    /// Rotate only the file. A test may span any number of rotations.
     func takeAndReset() -> SensorBag {
         stateLock.lock()
+        defer { stateLock.unlock() }
         let current = bag
         bag = SensorBag()
-        stateLock.unlock()
         return current
     }
 
-    /// Return a stable view of the unfinished bag without rotating it.
+    /// A stable bag identity for asynchronous checkpointing, even if a file
+    /// rotation occurs between handing it off and taking its snapshot.
+    func currentBag() -> SensorBag {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return bag
+    }
+
     func snapshot() -> [SensorEvent] {
         stateLock.lock()
-        let events = bag.snapshot
-        stateLock.unlock()
-        return events
+        defer { stateLock.unlock() }
+        return bag.snapshot
     }
 
-    func markHRVProtocolStage(_ stage: HRVStage, at timestamp: Date = Date()) {
-        let event = SensorEvent(timestamp: timestamp, data: .hrvStage(stage))
-        record(event)
+    /// The caller serializes this whole transition with Bluetooth ingestion.
+    /// The undo countdown stays in continuous capture. Once warmup begins,
+    /// keep the entire attempt in one bag, including a possible cancellation.
+    func transition(
+        to stage: HRVStage, at date: Date, location: LocationSample? = nil
+    ) -> (closed: SensorBag?, metrics: [HRVStage: StageMetrics]?) {
+        var closed = stage == .preLaying ? takeAndReset() : nil
+        let metrics = markHRVProtocolStage(stage, at: date, location: location)
+        if stage == .done || stage == .cancelled { closed = takeAndReset() }
+        return (closed, metrics)
     }
 
-    func recordLocation(_ sample: LocationSample, at timestamp: Date = Date()) {
-        let event = SensorEvent(timestamp: timestamp, data: .location(sample))
-        record(event)
+    @discardableResult
+    func markHRVProtocolStage(
+        _ stage: HRVStage, at timestamp: Date, location: LocationSample? = nil
+    ) -> [HRVStage: StageMetrics]? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if stage == .preLaying {
+            guard measurement == nil else { return nil }
+            measurement = OrthostaticMeasurement()
+        }
+        guard measurement != nil else { return nil }
+        bag.addEvent(SensorEvent(timestamp: timestamp, data: .hrvStage(stage)))
+        switch stage {
+        case .done:
+            if let location {
+                bag.addEvent(SensorEvent(timestamp: timestamp, data: .location(location)))
+            }
+            defer { measurement = nil }
+            return measurement?.metrics
+        case .cancelled:
+            measurement = nil
+        default:
+            measurement?.mark(stage, at: timestamp)
+        }
+        return nil
     }
 
     func markCustomEvent(_ message: String, at timestamp: Date = Date()) {
-        let event = SensorEvent(timestamp: timestamp, data: .custom(message))
-        record(event)
-    }
-
-    private func currentBag() -> SensorBag {
-        stateLock.lock()
-        let current = bag
-        stateLock.unlock()
-        return current
+        record(SensorEvent(timestamp: timestamp, data: .custom(message)))
     }
 }

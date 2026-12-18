@@ -65,7 +65,7 @@ enum HeartRateGraphScale {
 }
 
 enum SignalTimelineScale {
-    static let historyDuration: TimeInterval = 5 * 60
+    static let historyDuration: TimeInterval = 15 * 60
     static let initialVisibleDuration: TimeInterval = 30
     static let minimumVisibleDuration: TimeInterval = 2
     static let maximumECGVisibleDuration: TimeInterval = 60
@@ -120,7 +120,8 @@ enum SignalTimelineScale {
         case ...30: step = 10
         case ...60: step = 15
         case ...120: step = 30
-        default: step = 60
+        case ...300: step = 60
+        default: step = 180
         }
 
         var ticks: [Date] = []
@@ -167,8 +168,7 @@ final class RRIntervalGraphModel: ObservableObject {
     @Published var samples: [Sample] = []
     @Published var stageMarkers: [Date] = []
     private(set) var lastPackageTime: Date?
-    /// Maintain only the last 5 minutes of data by received timestamp.
-    let window: TimeInterval = 300
+    let window = SignalTimelineScale.historyDuration
 
     func reset() {
         DispatchQueue.main.async {
@@ -544,7 +544,7 @@ struct SynchronizedSignalGraphs: View {
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 if pausedEnd != nil {
-                    Button("Latest · 5 min", systemImage: "arrow.right.to.line") {
+                    Button("Latest · \(Int(SignalTimelineScale.historyDuration / 60)) min", systemImage: "arrow.right.to.line") {
                         resumeLatest()
                     }
                     .font(.caption)
@@ -610,7 +610,7 @@ struct SynchronizedSignalGraphs: View {
                     .font(.headline)
                 Spacer()
                 if pausedEnd != nil {
-                    Button("Latest · 5 min", systemImage: "arrow.right.to.line") {
+                    Button("Latest · \(Int(SignalTimelineScale.historyDuration / 60)) min", systemImage: "arrow.right.to.line") {
                         resumeLatest()
                     }
                     .font(.caption)

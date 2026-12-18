@@ -2,6 +2,97 @@ import CryptoKit
 import Foundation
 import HealthKit
 
+/// Only the serial file writer touches this directory. The checkpoint is a
+/// complete v1 prefix of the current bag. Atomic replacement keeps the previous
+/// prefix readable during a write. Renaming it to .bin commits it exactly once.
+struct ContinuousBagFiles {
+    let documents: URL
+    private let files = FileManager.default
+    private var pending: URL { documents.appendingPathComponent(".continuous-pending", isDirectory: true) }
+    // The suffix distinguishes full continuous-capture tests from legacy
+    // orthostatic files, which exported only a trimmed lying window.
+    static func isTestFile(_ url: URL) -> Bool { url.lastPathComponent.hasSuffix("-test.bin") }
+
+    private func directory(test: Bool) -> URL {
+        documents.appendingPathComponent(test ? "orthostatic" : "continuous", isDirectory: true)
+    }
+
+    private func startsTest(_ events: [SensorEvent]) -> Bool {
+        guard let first = events.first, case .hrvStage(.preLaying) = first.data else { return false }
+        return true
+    }
+
+    private func partial(_ id: UUID) -> URL {
+        pending.appendingPathComponent(id.uuidString).appendingPathExtension("partial")
+    }
+
+    private func receipt(for file: URL) -> URL {
+        pending.appendingPathComponent(file.lastPathComponent).appendingPathExtension("pending")
+    }
+
+    func checkpoint(_ bag: SensorBag) throws {
+        guard !bag.isEmpty else { return }
+        try files.createDirectory(at: pending, withIntermediateDirectories: true)
+        try bag.saveBinary(to: partial(bag.id))
+    }
+
+    func finalize(_ bag: SensorBag, at date: Date = Date()) throws -> URL {
+        try checkpoint(bag)
+        return try promote(partial(bag.id), at: date, test: startsTest(bag.snapshot))
+    }
+
+    private func promote(_ source: URL, at date: Date, test: Bool) throws -> URL {
+        let directory = directory(test: test)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let timestamp = Int(date.timeIntervalSince1970)
+        let ending = test ? "-test.bin" : ".bin"
+        var destination = directory.appendingPathComponent("\(timestamp)\(ending)")
+        var suffix = 0
+        while files.fileExists(atPath: destination.path) {
+            suffix += 1
+            destination = directory.appendingPathComponent("\(timestamp)-\(suffix)\(ending)")
+        }
+        // Leave a retry marker before the rename, including for deferred RR
+        // imports. A crash can leave a marker without a file, never the reverse.
+        try Data().write(to: receipt(for: destination), options: .atomic)
+        try files.moveItem(at: source, to: destination)
+        SensorBagPersistence.invalidateECGFileIndex()
+        return destination
+    }
+
+    func complete(_ file: URL) throws {
+        try files.removeItem(at: receipt(for: file))
+    }
+
+    /// Finalize interrupted prefixes and retry any files whose delivery was
+    /// interrupted. Existing HealthKit sync identifiers make retries idempotent.
+    func recover(onError: (URL, Error) -> Void = { url, error in
+        CustomLogger.log("[Continuous] Skipping \(url.lastPathComponent): \(error.localizedDescription)")
+    }) throws -> [URL] {
+        guard files.fileExists(atPath: pending.path) else { return [] }
+        let urls = try files.contentsOfDirectory(at: pending, includingPropertiesForKeys: [.contentModificationDateKey])
+        var result: [URL] = []
+        for marker in urls where marker.pathExtension == "pending" {
+            let name = marker.deletingPathExtension()
+            let file = directory(test: Self.isTestFile(name)).appendingPathComponent(name.lastPathComponent)
+            if files.fileExists(atPath: file.path) {
+                result.append(file)
+            }
+        }
+        for url in urls where url.pathExtension == "partial" {
+            do {
+                let date = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                let events = try SensorBagPersistence.decodeEventsFromBinary(Data(contentsOf: url))
+                result.append(try promote(url, at: date ?? Date(), test: startsTest(events)))
+            } catch {
+                // Leave the damaged prefix in place and recover the remaining files.
+                onError(url, error)
+            }
+        }
+        return result.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+}
+
 /// Utilities for persisting sensor bags and exporting heartbeats to HealthKit.
 enum SensorBagPersistence {
     /// Maps the Polar device's monotonic ECG clock onto wall time. A single
@@ -100,12 +191,11 @@ enum SensorBagPersistence {
     }
 
     private struct ECGFileIndexCache {
-        let directoryPath: String
         let modificationDate: Date
         let entries: [ECGFileIndexEntry]
     }
 
-    private static var ecgFileIndexCache: ECGFileIndexCache?
+    private static var ecgFileIndexCache: [String: ECGFileIndexCache] = [:]
 
     private struct FileMetadata {
         let size: Int64
@@ -144,31 +234,109 @@ enum SensorBagPersistence {
     private static var activeBackfill: ActiveBackfill?
     private static var resetInProgress = false
 
-    /// Save a sensor bag to the documents directory under the given subdirectory.
-    /// - Returns: URL of the saved file.
-    static func save(_ bag: SensorBag, subdir: String, maxAttempts: Int = 5) throws -> URL {
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir = documents.appendingPathComponent(subdir, isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let timestamp = Int(Date().timeIntervalSince1970)
+    /// A forced file boundary (e.g. a reconnect) must not supersede the
+    /// lying series before the next normal rotation. Survives a relaunch.
+    static var resumeOrdinaryRRAt: Date? {
+        get { UserDefaults.standard.object(forKey: UserDefaultsKeys.HRV_RR_RESUME_AT) as? Date }
+        set { UserDefaults.standard.set(newValue, forKey: UserDefaultsKeys.HRV_RR_RESUME_AT) }
+    }
 
-        for attempt in 0..<maxAttempts {
-            let suffix = attempt == 0 ? "" : "-\(attempt)"
-            let candidate = dir.appendingPathComponent("\(timestamp)\(suffix).bin")
-            if !FileManager.default.fileExists(atPath: candidate.path) {
-                try bag.saveBinary(to: candidate)
-                if subdir == Profile.continuous.rawValue {
-                    invalidateECGFileIndex()
-                }
-                return candidate
-            }
+    struct RRSeries {
+        let beats: [(Date, Bool)]
+        let syncPrefix: String
+        let isLying: Bool
+    }
+
+    /// The in-memory prompt and the saved test use exactly the same packets
+    /// and sync key, even after more samples are appended to the test.
+    struct LyingWindow {
+        let prompt: Date
+        let range: Range<Int>
+        let series: RRSeries
+
+        init?(_ events: [SensorEvent]) {
+            guard let start = events.firstIndex(where: {
+                if case .hrvStage(.laying) = $0.data { return true }
+                return false
+            }), let end = events.firstIndex(where: {
+                if case .hrvStage(.waitingForStanding) = $0.data { return true }
+                return false
+            }), start < end else { return nil }
+            prompt = events[end].timestamp
+            range = start..<end
+            let packets = events[range].filter { $0.recordingHealthStream == .hr }
+            let hash = sha256Hex(SensorBag()._serializeV1(packets))
+            series = RRSeries(
+                beats: rrBeats(from: packets),
+                syncPrefix: syncIdentifier(profile: .orthostatic, stream: "rr_laying", fileHash: hash),
+                isLying: true
+            )
         }
+    }
 
-        throw NSError(
-            domain: "SensorBagPersistence",
-            code: 1,
-            userInfo: [NSLocalizedDescriptionKey: "Unable to generate unique filename after \(maxAttempts) attempts"]
-        )
+    static func rrSeries(
+        from events: [SensorEvent], profile: Profile, fileHash: String, fullTest: Bool
+    ) -> [RRSeries] {
+        func series(_ packets: [SensorEvent], stream: String, lying: Bool = false) -> RRSeries {
+            RRSeries(
+                beats: rrBeats(from: packets),
+                syncPrefix: syncIdentifier(profile: profile, stream: stream, fileHash: fileHash),
+                isLying: lying
+            )
+        }
+        if fullTest, let window = LyingWindow(events) {
+            // Never bridge a gap across the lying window when computing RR.
+            return [
+                series(Array(events[..<window.range.lowerBound]), stream: "rr_warmup"),
+                window.series,
+                series(Array(events[window.range.upperBound...]), stream: "rr_after"),
+            ].filter { !$0.beats.isEmpty }
+        }
+        if profile == .orthostatic && !fullTest {
+            let trimmed = orthostaticRRWindowEvents(from: events)
+            return [series(trimmed, stream: "rr_laying", lying: true)].filter { !$0.beats.isEmpty }
+        }
+        // Includes a cancelled or interrupted test that never reached the prompt.
+        return [series(events, stream: "rr", lying: isLyingSeries(events))].filter { !$0.beats.isEmpty }
+    }
+
+    enum ImportSource {
+        case lying(LyingWindow)
+        case file(URL)
+    }
+
+    static func importRecording(
+        _ source: ImportSource, deviceName: String?, mode: ImportMode,
+        completion: @escaping (ImportResult) -> Void
+    ) {
+        switch source {
+        case .lying(let window):
+            writeBeatsToHealthKit(
+                window.series.beats, deviceName: deviceName,
+                syncIdentifierPrefix: window.series.syncPrefix, isLying: true, mode: mode
+            ) { result in deliverImportResult(result, to: completion) }
+        case .file(let url):
+            importSavedBagToHealthKit(
+                fileURL: url, profile: ContinuousBagFiles.isTestFile(url) ? .orthostatic : .continuous,
+                deviceName: deviceName, mode: mode, completion: completion
+            )
+        }
+    }
+
+    static func isLyingSeries(_ events: [SensorEvent]) -> Bool {
+        guard let first = events.first, case .hrvStage(.laying) = first.data,
+              let last = events.last, case .hrvStage(.waitingForStanding) = last.data
+        else { return false }
+        return true
+    }
+
+    static func heartbeatMetadata(syncIdentifier: String, isLying: Bool) -> [String: Any] {
+        var metadata = syncMetadata(syncIdentifier: syncIdentifier)
+        if isLying {
+            metadata["com.artemz.fitness_exporter.hrv.protocol"] = "orthostatic"
+            metadata["com.artemz.fitness_exporter.hrv.stage"] = HRVStage.laying.rawValue
+        }
+        return metadata
     }
 
     /// Import one previously-saved SensorBag file into HealthKit using idempotent sync identifiers.
@@ -216,9 +384,10 @@ enum SensorBagPersistence {
             }
 
             let hrPoints = heartRatePoints(from: events)
-            let rrEvents = profile == .orthostatic ? orthostaticRRWindowEvents(from: events) : events
-            let beats = rrBeats(from: rrEvents)
-            if hrPoints.isEmpty, beats.isEmpty {
+            let hash = sha256Hex(fileData)
+            let fullTest = profile == .orthostatic && ContinuousBagFiles.isTestFile(fileURL)
+            let series = rrSeries(from: events, profile: profile, fileHash: hash, fullTest: fullTest)
+            if hrPoints.isEmpty, series.isEmpty {
                 do {
                     try verifyFileUnchanged(
                         fileURL: fileURL,
@@ -240,13 +409,7 @@ enum SensorBagPersistence {
                 return
             }
 
-            let hash = sha256Hex(fileData)
             let hrSyncIdentifier = syncIdentifier(profile: profile, stream: "hr", fileHash: hash)
-            let rrSyncPrefix = syncIdentifier(
-                profile: profile,
-                stream: profile == .orthostatic ? "rr_laying" : "rr",
-                fileHash: hash
-            )
 
             DispatchQueue.main.async {
                 HealthKitManager.requestWriteAuthorization { success in
@@ -281,14 +444,17 @@ enum SensorBagPersistence {
                         }
                     }
 
-                    if !beats.isEmpty {
+                    for rr in series {
                         group.enter()
+                        // The prompt may already have published lying RR. Check its exact
+                        // sync key even on a brand-new file. The other series are new.
                         writeBeatsToHealthKitAuthorized(
-                            beats,
+                            rr.beats,
                             deviceName: deviceName,
                             store: store,
-                            syncIdentifierPrefix: rrSyncPrefix,
-                            mode: mode
+                            syncIdentifierPrefix: rr.syncPrefix,
+                            isLying: rr.isLying,
+                            mode: fullTest && rr.isLying ? .recovery : mode
                         ) { result in
                             appendResult(result)
                             group.leave()
@@ -334,6 +500,15 @@ enum SensorBagPersistence {
         migrateLegacyHeartRates: Bool = false,
         completion: @escaping (BackfillSummary) -> Void
     ) {
+        if let until = resumeOrdinaryRRAt, until > Date() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + until.timeIntervalSinceNow) {
+                backfillSavedBagsToHealthKit(
+                    onlyPending: onlyPending, migrateLegacyHeartRates: migrateLegacyHeartRates,
+                    completion: completion
+                )
+            }
+            return
+        }
         switch beginBackfill(
             onlyPending: onlyPending,
             migrateLegacyHeartRates: migrateLegacyHeartRates,
@@ -531,6 +706,8 @@ enum SensorBagPersistence {
         _ beats: [(Date, Bool)],
         deviceName: String?,
         syncIdentifierPrefix: String? = nil,
+        isLying: Bool = false,
+        mode: ImportMode = .recovery,
         completion: ((ImportResult) -> Void)? = nil
     ) {
         guard HKHealthStore.isHealthDataAvailable() else {
@@ -548,7 +725,8 @@ enum SensorBagPersistence {
                 deviceName: deviceName,
                 store: store,
                 syncIdentifierPrefix: syncIdentifierPrefix,
-                mode: .recovery,
+                isLying: isLying,
+                mode: mode,
                 completion: completion
             )
         }
@@ -975,11 +1153,21 @@ enum SensorBagPersistence {
         workStateLock.unlock()
     }
 
+    /// Share the boundary beat, so the RR crossing the page boundary occurs
+    /// exactly once. A short last page is still a valid series.
+    static func heartbeatPages(_ beats: [(Date, Bool)], limit: Int) -> [[(Date, Bool)]] {
+        guard beats.count >= 2, limit >= 2 else { return [] }
+        return stride(from: 0, to: beats.count - 1, by: limit - 1).map { start in
+            Array(beats[start..<min(start + limit, beats.count)])
+        }
+    }
+
     private static func writeBeatsToHealthKitAuthorized(
         _ beats: [(Date, Bool)],
         deviceName: String?,
         store: HKHealthStore,
         syncIdentifierPrefix: String?,
+        isLying: Bool = false,
         mode: ImportMode,
         completion: ((ImportResult) -> Void)?
     ) {
@@ -988,10 +1176,7 @@ enum SensorBagPersistence {
             return
         }
 
-        let maxCount = HKHeartbeatSeriesBuilder.maximumCount
-        let pages: [[(Date, Bool)]] = stride(from: 0, to: beats.count, by: maxCount).map {
-            Array(beats[$0..<min($0 + maxCount, beats.count)])
-        }
+        let pages = heartbeatPages(beats, limit: HKHeartbeatSeriesBuilder.maximumCount)
         let heartbeatType = HKSeriesType.heartbeat()
         var didImportAny = false
         var hadWritablePage = false
@@ -1026,7 +1211,8 @@ enum SensorBagPersistence {
                     page,
                     store: store,
                     device: getDevice(deviceName: deviceName),
-                    syncIdentifier: pageSyncIdentifier
+                    syncIdentifier: pageSyncIdentifier,
+                    isLying: isLying
                 ) { result in
                     switch result {
                     case .imported:
@@ -1191,6 +1377,7 @@ enum SensorBagPersistence {
         store: HKHealthStore,
         device: HKDevice,
         syncIdentifier: String?,
+        isLying: Bool,
         completion: ((ImportResult) -> Void)?
     ) {
         guard page.count >= HRVConstants.MIN_HEARTBEATS else {
@@ -1231,7 +1418,8 @@ enum SensorBagPersistence {
         }
 
         if let syncIdentifier {
-            builder.addMetadata(syncMetadata(syncIdentifier: syncIdentifier)) { success, error in
+            let metadata = heartbeatMetadata(syncIdentifier: syncIdentifier, isLying: isLying)
+            builder.addMetadata(metadata) { success, error in
                 guard success else {
                     builder.discard()
                     let message = "Can't set heartbeat metadata: \(error?.localizedDescription ?? "unknown error")"
@@ -1691,13 +1879,20 @@ enum SensorBagPersistence {
         }
     }
 
+    static func canMatchLegacyHeartbeat(beatCount: Int, metadata: [String: Any]?) -> Bool {
+        // Untagged exports required at least ten beats. Never match an adjacent
+        // short file or a series that already has a different sync identifier.
+        beatCount >= 10 && metadata?[HKMetadataKeySyncIdentifier] == nil
+    }
+
     private static func hasLegacyHeartbeatSeries(
         page: [(Date, Bool)],
         deviceName: String?,
         store: HKHealthStore,
         completion: @escaping (Result<Bool, Error>) -> Void
     ) {
-        guard let start = page.first?.0, let end = page.last?.0 else {
+        guard canMatchLegacyHeartbeat(beatCount: page.count, metadata: nil),
+              let start = page.first?.0, let end = page.last?.0 else {
             completion(.success(false))
             return
         }
@@ -1724,6 +1919,7 @@ enum SensorBagPersistence {
                 let deviceMatches = deviceName == nil || sample.device?.name == deviceName
                 return sourceMatches
                     && deviceMatches
+                    && canMatchLegacyHeartbeat(beatCount: sample.count, metadata: sample.metadata)
                     && sample.count == expectedCount
                     && abs(sample.startDate.timeIntervalSince(start)) < 1
                     && abs(sample.endDate.timeIntervalSince(end)) < 1
@@ -1876,11 +2072,11 @@ enum SensorBagPersistence {
             (livePoints.first?.timestamp ?? .distantFuture) <= range.lowerBound
             && (livePoints.last?.timestamp ?? .distantPast) >= range.upperBound
         if !liveCoversRange {
-            let directory = recordingDirectory ?? documentsDirectory().appendingPathComponent(
-                Profile.continuous.rawValue,
-                isDirectory: true
-            )
-            for entry in try candidateECGFiles(in: directory, covering: range) {
+            let directories = recordingDirectory.map { [$0] } ?? Profile.allCases.map {
+                documentsDirectory().appendingPathComponent($0.rawValue, isDirectory: true)
+            }
+            let entries = try directories.flatMap { try candidateECGFiles(in: $0, covering: range) }
+            for entry in entries.sorted(by: { $0.finalizedAt < $1.finalizedAt }) {
                 let snapshot = try readStableFile(fileURL: entry.url)
                 do {
                     filePoints.append(
@@ -2117,8 +2313,7 @@ enum SensorBagPersistence {
         let modificationDate = attributes[.modificationDate] as? Date ?? .distantPast
 
         ecgFileIndexLock.lock()
-        if let cache = ecgFileIndexCache,
-           cache.directoryPath == directory.path,
+        if let cache = ecgFileIndexCache[directory.path],
            cache.modificationDate == modificationDate {
             ecgFileIndexLock.unlock()
             return cache.entries
@@ -2146,8 +2341,7 @@ enum SensorBagPersistence {
         }
 
         ecgFileIndexLock.lock()
-        ecgFileIndexCache = ECGFileIndexCache(
-            directoryPath: directory.path,
+        ecgFileIndexCache[directory.path] = ECGFileIndexCache(
             modificationDate: modificationDate,
             entries: entries
         )
@@ -2155,13 +2349,13 @@ enum SensorBagPersistence {
         return entries
     }
 
-    private static func invalidateECGFileIndex() {
+    fileprivate static func invalidateECGFileIndex() {
         ecgFileIndexLock.lock()
-        ecgFileIndexCache = nil
+        ecgFileIndexCache.removeAll()
         ecgFileIndexLock.unlock()
     }
 
-    private static func decodeEventsFromBinary(_ data: Data) throws -> [SensorEvent] {
+    static func decodeEventsFromBinary(_ data: Data) throws -> [SensorEvent] {
         var reader = BinaryReader(data: data)
         let version = try reader.readUInt32()
         guard version == 0 || version == 1 else {
@@ -2178,12 +2372,12 @@ enum SensorBagPersistence {
             case 1:
                 let sampleCount = Int(try reader.readUInt32())
                 var samples: [HRSample] = []
-                samples.reserveCapacity(sampleCount)
+                samples.reserveCapacity(min(sampleCount, 1024))
                 for _ in 0..<sampleCount {
                     let value = Int(try reader.readInt32())
                     let rrCount = Int(try reader.readUInt32())
                     var rrIntervals: [Double] = []
-                    rrIntervals.reserveCapacity(rrCount)
+                    rrIntervals.reserveCapacity(min(rrCount, 1024))
                     for _ in 0..<rrCount {
                         rrIntervals.append(try reader.readDouble())
                     }

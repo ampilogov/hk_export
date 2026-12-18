@@ -1,6 +1,6 @@
 import Foundation
 
-/// Stages of an orthostatic HRV session.
+/// The raw values are SensorBag v1 stage markers, also read by Overfit.
 enum HRVStage: String, Codable {
     case preLaying
     case laying
@@ -8,19 +8,69 @@ enum HRVStage: String, Codable {
     case standing
     case cooldown
     case done
+    case cancelled
 }
 
-/// Timestamp for when a stage started.
-/// TODO: get rid of, replace with a pair.
-struct HRVStageTimestamp: Codable {
-    let stage: HRVStage
-    let time: Date
-}
-
-/// Metrics calculated for a segment of RR intervals.
 struct StageMetrics {
     let rmssd: Double
     let meanHR: Double
+}
+
+/// Keep only the two RR windows needed for the on-device summary. This state
+/// belongs to the test and survives rotation of the continuous recording file.
+struct OrthostaticMeasurement {
+    private struct Window {
+        var start: Date?
+        var end: Date?
+        var intervals: [TimeInterval] = []
+
+        mutating func append(_ interval: TimeInterval, endingAt beat: Date) {
+            guard let start, beat >= start, beat < (end ?? .distantFuture) else { return }
+            intervals.append(interval)
+        }
+
+        var metrics: StageMetrics? {
+            guard intervals.count >= 2 else { return nil }
+            return HRVMetricsCalculator.metrics(from: intervals)
+        }
+    }
+
+    private var laying = Window()
+    private var standing = Window()
+
+    mutating func mark(_ stage: HRVStage, at date: Date) {
+        switch stage {
+        case .laying: laying.start = date
+        case .waitingForStanding: laying.end = date
+        case .standing: standing.start = date
+        case .cooldown: standing.end = date
+        case .preLaying, .done, .cancelled: break
+        }
+    }
+
+    mutating func append(_ batch: HRSamples, receivedAt date: Date) {
+        // Packets can straddle a transition. Match Overfit by counting each
+        // beat end in [start, end), anchored to the newest beat in its packet.
+        var end = date
+        var beats: [(TimeInterval, Date)] = []
+        for sample in batch.samples.reversed() {
+            for rr in sample.rrIntervals.reversed() where rr.isFinite && rr > 0 {
+                beats.append((rr, end))
+                end = end.addingTimeInterval(-rr)
+            }
+        }
+        for (rr, beat) in beats.reversed() {
+            laying.append(rr, endingAt: beat)
+            standing.append(rr, endingAt: beat)
+        }
+    }
+
+    var metrics: [HRVStage: StageMetrics] {
+        var result: [HRVStage: StageMetrics] = [:]
+        result[.laying] = laying.metrics
+        result[.standing] = standing.metrics
+        return result
+    }
 }
 
 /// Utility for computing HRV metrics.
@@ -43,67 +93,4 @@ class HRVMetricsCalculator {
     static func metrics(from rr: [Double]) -> StageMetrics {
         StageMetrics(rmssd: rmssd(rr), meanHR: meanHeartRate(rr))
     }
-}
-
-/// Processes events from a sensor data bag and returns metrics by stage.
-func processSensorDataBag(_ bag: SensorBag) -> [HRVStage: StageMetrics] {
-    let events = bag.snapshot
-    let rrPairs: [(Double, Date)] = events.compactMap { event -> [(Double, Date)]? in
-        switch event.data {
-        case .hrSamples(let sample):
-            return sample.samples.flatMap { s in s.rrIntervals.map { ($0, event.timestamp) } }
-        case .ecgSamples, .accSamples, .battery, .hrvStage, .location, .custom:
-            return nil
-        }
-    }.flatMap { $0 }
-
-    guard !rrPairs.isEmpty else { return [:] }
-
-    var timesByArrival = Array(repeating: rrPairs[0].1, count: rrPairs.count)
-    var idx = 0
-    while idx < rrPairs.count {
-        let packetTime = rrPairs[idx].1
-        let startIdx = idx
-        while idx < rrPairs.count && rrPairs[idx].1 == packetTime { idx += 1 }
-        var suffix: TimeInterval = 0
-        for j in stride(from: idx - 1, through: startIdx, by: -1) {
-            timesByArrival[j] = packetTime.addingTimeInterval(-suffix)
-            suffix += rrPairs[j].0
-        }
-    }
-
-    guard let anchor = timesByArrival.first else { return [:] }
-    var timesByRR: [Date] = []
-    timesByRR.reserveCapacity(rrPairs.count)
-    var cumsum: TimeInterval = 0
-    for i in 0..<rrPairs.count {
-        if i == 0 {
-            timesByRR.append(anchor)
-        } else {
-            cumsum += rrPairs[i].0
-            timesByRR.append(anchor.addingTimeInterval(cumsum))
-        }
-    }
-    let values = rrPairs.map { $0.0 }
-
-    let stageEvents: [HRVStageTimestamp] = events.compactMap { event in
-        switch event.data {
-        case .hrvStage(let stage):
-            return HRVStageTimestamp(stage: stage, time: event.timestamp)
-        case .hrSamples, .ecgSamples, .accSamples, .battery, .location, .custom:
-            return nil
-        }
-    }.sorted { $0.time < $1.time }
-
-    var results: [HRVStage: StageMetrics] = [:]
-    for (i, event) in stageEvents.enumerated() {
-        guard event.stage == .laying || event.stage == .standing else { continue }
-        let start = event.time
-        let end = i + 1 < stageEvents.count ? stageEvents[i + 1].time : (timesByRR.last ?? start)
-        let stageRR = zip(values, timesByRR)
-            .filter { _, t in t >= start && t <= end }
-            .map { $0.0 }
-        results[event.stage] = HRVMetricsCalculator.metrics(from: stageRR)
-    }
-    return results
 }

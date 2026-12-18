@@ -1,3 +1,4 @@
+import Combine
 import CryptoKit
 import SwiftUI
 import UserNotifications
@@ -261,7 +262,8 @@ final class SensorBagCompatibilityTests: XCTestCase {
     func test_signalTimeline_limitsHistoryAndECGRenderingRange() {
         XCTAssertEqual(SignalTimelineScale.clampedDuration(1), 2)
         XCTAssertEqual(SignalTimelineScale.clampedDuration(30), 30)
-        XCTAssertEqual(SignalTimelineScale.clampedDuration(600), 300)
+        XCTAssertEqual(SignalTimelineScale.clampedDuration(600), 600)
+        XCTAssertEqual(SignalTimelineScale.clampedDuration(1800), 900)
         XCTAssertEqual(
             SignalTimelineScale.zoomedDuration(
                 baseDuration: 30,
@@ -376,16 +378,673 @@ final class SensorBagCompatibilityTests: XCTestCase {
         XCTAssertTrue(afterGap[0].beginsNewSegment)
     }
 
-    func test_orthostaticRecording_discardsOnlyShortManualStops() {
-        XCTAssertTrue(
-            OrthostaticHRV.shouldDiscard(reason: .user, elapsed: 9.999)
+    private final class TestHeartRateSensor: BluetoothManager {
+        var ready = false
+        var connectionAttempts: [String] = []
+        var link = BluetoothConnectionStateMachine()
+        var restarted: [SensorStreamKind] = []
+        var reconnects = 0
+        override var connectionState: BluetoothConnectionStateMachine { link }
+        override func restartStream(_ stream: SensorStreamKind, reason: String) { restarted.append(stream) }
+        override func reconnectStalledPolar() { reconnects += 1 }
+
+        let events = PassthroughSubject<BluetoothLifecycleEvent, Never>()
+        let packets = PassthroughSubject<SensorEvent, Never>()
+
+        override var sensorPublisher: AnyPublisher<SensorEvent, Never> {
+            packets.eraseToAnyPublisher()
+        }
+
+        override var lifecyclePublisher: AnyPublisher<BluetoothLifecycleEvent, Never> {
+            events.eraseToAnyPublisher()
+        }
+        override var isReadyForRecording: Bool { ready }
+        override func connect(to device: RememberedDevice) { connectionAttempts.append(device.id) }
+        override func disconnect() { isConnected = false }
+    }
+
+    @MainActor
+    func test_orthostaticCountdown_doesNotRestartContinuousCaptureOrSurviveStop() throws {
+        let defaults = UserDefaults.standard
+        let deviceID = UUID().uuidString
+        let keys = [
+            UserDefaultsKeys.LAST_HRV_DEVICE, UserDefaultsKeys.HRV_REMEMBERED_DEVICES,
+            UserDefaultsKeys.CONTINUOUS_RECORDING_DEVICE, UserDefaultsKeys.ACTIVE_CONTINUOUS_RECORDING,
+            UserDefaultsKeys.HRV_RR_RESUME_AT
+        ]
+        let oldValues = keys.map { defaults.object(forKey: $0) }
+        defer {
+            for (key, value) in zip(keys, oldValues) { defaults.set(value, forKey: key) }
+        }
+        let sensor = BluetoothManager.RememberedDevice(id: deviceID, name: "Test sensor", lastSeen: Date())
+        defaults.set(try JSONEncoder().encode([sensor]), forKey: UserDefaultsKeys.HRV_REMEMBERED_DEVICES)
+        defaults.set(deviceID, forKey: UserDefaultsKeys.LAST_HRV_DEVICE)
+        defaults.set(deviceID, forKey: UserDefaultsKeys.CONTINUOUS_RECORDING_DEVICE)
+        let manager = TestHeartRateSensor()
+        let owner = HRVSessionOwner(manager: manager)
+        let recorder = owner.continuousRecorder
+        defer { recorder.stop() }
+        XCTAssertEqual(manager.connectionAttempts, [deviceID])
+        XCTAssertTrue(recorder.waitingToResume)
+        XCTAssertTrue(owner.recordingActive)
+        XCTAssertFalse(recorder.isRunning)
+        let test = OrthostaticProtocol(warmup: 2, laying: 60, standing: 60)
+        recorder.startOrthostaticTest(test, graph: owner.eventBridge.graphModel)
+        XCTAssertNil(recorder.orthostatic.test)
+
+        manager.isConnected = true
+        manager.events.send(.connected(generation: 1))
+        let start = try XCTUnwrap(recorder.captureStart)
+        XCTAssertFalse(recorder.waitingToResume)
+        XCTAssertFalse(recorder.canStartOrthostaticTest)
+        manager.ready = true
+        manager.events.send(.streamReady(.hr, generation: 1))
+        var exports = 0
+        recorder.startOrthostaticTest(test, graph: owner.eventBridge.graphModel) { exports += 1 }
+        XCTAssertNotNil(recorder.orthostatic.test)
+        XCTAssertFalse(recorder.canStartOrthostaticTest)
+        recorder.orthostatic.cancel()
+        XCTAssertEqual(exports, 0)
+        XCTAssertTrue(recorder.canStartOrthostaticTest)
+        XCTAssertEqual(recorder.captureStart, start)
+        XCTAssertTrue(owner.recordingActive)
+        XCTAssertEqual(defaults.string(forKey: UserDefaultsKeys.CONTINUOUS_RECORDING_DEVICE), deviceID)
+
+        recorder.startOrthostaticTest(test, graph: owner.eventBridge.graphModel)
+        recorder.stop()
+        XCTAssertNil(recorder.orthostatic.test)
+        XCTAssertFalse(owner.recordingActive)
+        XCTAssertNil(defaults.string(forKey: UserDefaultsKeys.CONTINUOUS_RECORDING_DEVICE))
+        manager.events.send(.streamReady(.hr, generation: 2))
+        recorder.resumeIfRequested()
+        XCTAssertFalse(recorder.isRunning)
+        XCTAssertFalse(recorder.waitingToResume)
+        XCTAssertEqual(manager.connectionAttempts, [deviceID])
+    }
+
+    private func temporaryRecordingFiles() -> ContinuousBagFiles {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let keys = [
+            UserDefaultsKeys.LAST_HRV_DEVICE, UserDefaultsKeys.HRV_REMEMBERED_DEVICES,
+            UserDefaultsKeys.CONTINUOUS_RECORDING_DEVICE, UserDefaultsKeys.ACTIVE_CONTINUOUS_RECORDING,
+            UserDefaultsKeys.HRV_RR_RESUME_AT
+        ]
+        let previous = keys.map { UserDefaults.standard.object(forKey: $0) }
+        addTeardownBlock {
+            for (key, value) in zip(keys, previous) { UserDefaults.standard.set(value, forKey: key) }
+            try? FileManager.default.removeItem(at: root)
+        }
+        SensorBagPersistence.resumeOrdinaryRRAt = nil
+        return ContinuousBagFiles(documents: root)
+    }
+
+    @MainActor
+    func test_lyingRR_relaunchDefersOrdinaryImportsUntilStop() async throws {
+        let files = temporaryRecordingFiles()
+        let start = Date()
+        let recorder = SensorBagRecorder()
+        let sample = HRSample(
+            value: 60, contactSupported: nil, contactDetected: nil,
+            energyExpended: nil, rrIntervals: [1]
         )
-        XCTAssertFalse(
-            OrthostaticHRV.shouldDiscard(reason: .user, elapsed: 10)
+        _ = recorder.transition(to: .preLaying, at: start.addingTimeInterval(-2))
+        _ = recorder.transition(to: .laying, at: start)
+        recorder.record(SensorEvent(
+            timestamp: start.addingTimeInterval(1), data: .hrSamples(HRSamples(samples: [sample]))
+        ))
+        let prompt = start.addingTimeInterval(2)
+        XCTAssertNil(recorder.transition(to: .waitingForStanding, at: prompt).closed)
+        let live = try XCTUnwrap(SensorBagPersistence.LyingWindow(recorder.snapshot()))
+        try files.checkpoint(recorder.currentBag())
+        let recovered = try files.recover()
+        let url = try XCTUnwrap(recovered.first)
+        XCTAssertEqual(url.deletingLastPathComponent().lastPathComponent, "orthostatic")
+        XCTAssertTrue(ContinuousBagFiles.isTestFile(url))
+        XCTAssertEqual(try files.recover(), [url])
+        SensorBagPersistence.resumeOrdinaryRRAt = prompt.addingTimeInterval(ContinuousRecorder.fileInterval)
+
+        var submitted: [String] = []
+        let lyingReady = expectation(description: "Lying series recovered immediately")
+        let restReady = expectation(description: "Remainder released at Stop")
+        let writer = ContinuousRecorder(manager: TestHeartRateSensor(), files: files) {
+            source, _, mode, complete in
+            XCTAssertEqual(mode, .recovery)
+            switch source {
+            case .lying(let window):
+                XCTAssertEqual(window.series.syncPrefix, live.series.syncPrefix)
+                submitted.append("lying")
+                complete(.alreadyPresent)
+                lyingReady.fulfill()
+            case .file(let file):
+                XCTAssertEqual(file, url)
+                submitted.append("file")
+                complete(.imported)
+                restReady.fulfill()
+            }
+        }
+        writer.recoverPendingFiles()
+        await fulfillment(of: [lyingReady], timeout: 3)
+        XCTAssertEqual(submitted, ["lying"])
+        XCTAssertEqual(writer.lyingRRStatus, .ready)
+        writer.stop()
+        await fulfillment(of: [restReady], timeout: 3)
+        XCTAssertEqual(submitted, ["lying", "file"])
+        XCTAssertNil(SensorBagPersistence.resumeOrdinaryRRAt)
+    }
+
+    private func packet(at date: Date, rr: Double = 0.8) -> SensorEvent {
+        let sample = HRSample(
+            value: 75, contactSupported: nil, contactDetected: nil, energyExpended: nil, rrIntervals: [rr]
         )
-        XCTAssertFalse(
-            OrthostaticHRV.shouldDiscard(reason: .timer, elapsed: 2)
+        return SensorEvent(timestamp: date, data: .hrSamples(HRSamples(samples: [sample])))
+    }
+
+    @MainActor
+    func test_resume_recordsFromFirstPacketWhileAStreamIsSilent() async throws {
+        let files = temporaryRecordingFiles()
+        let defaults = UserDefaults.standard
+        let device = BluetoothManager.RememberedDevice(id: UUID().uuidString, name: "Polar H10", lastSeen: Date())
+        defaults.set(try JSONEncoder().encode([device]), forKey: UserDefaultsKeys.HRV_REMEMBERED_DEVICES)
+        defaults.set(device.id, forKey: UserDefaultsKeys.LAST_HRV_DEVICE)
+        defaults.set(device.id, forKey: UserDefaultsKeys.CONTINUOUS_RECORDING_DEVICE)
+        let manager = TestHeartRateSensor()
+        let saved = expectation(description: "Both sides of the interruption saved")
+        saved.expectedFulfillmentCount = 2
+        var intervals: [Double] = []
+        let writer = ContinuousRecorder(manager: manager, files: files) {
+            source, _, _, complete in
+            guard case .file(let url) = source else { return XCTFail("Expected a file") }
+            do {
+                let events = try SensorBagPersistence.decodeEventsFromBinary(Data(contentsOf: url))
+                for event in events {
+                    if case .hrSamples(let batch) = event.data {
+                        intervals += batch.samples.flatMap(\.rrIntervals)
+                    }
+                }
+            } catch { XCTFail(error.localizedDescription) }
+            complete(.imported)
+            saved.fulfill()
+        }
+        func send(_ event: BluetoothLifecycleEvent) {
+            XCTAssertTrue(manager.link.handle(event))
+            manager.isConnected = manager.link.isConnected
+            manager.ready = manager.link.isReady
+            manager.events.send(event)
+        }
+        func sendHealthyStreams(at date: Date, rr: Double) {
+            manager.packets.send(packet(at: date, rr: rr))
+            let sample = ECGSample(timestamp: 1, voltage: 5)
+            manager.packets.send(SensorEvent(timestamp: date, data: .ecgSamples(ECGSamples(samples: [sample]))))
+        }
+
+        writer.resumeIfRequested()
+        manager.link.requestConnection(requiredStreams: [.hr, .ecg, .acc])
+        manager.packets.send(packet(at: Date()))
+        send(.connected(generation: 1))
+        let start = try XCTUnwrap(writer.captureStart)
+        sendHealthyStreams(at: start, rr: 0.9)
+        send(.streamReady(.hr, generation: 1))
+        send(.streamReady(.ecg, generation: 1))
+        XCTAssertFalse(writer.canStartOrthostaticTest)
+
+        // The ACC subscription never produced a sample or a failure callback.
+        for (seconds, rr) in [(15.0, 1.0), (30.0, 1.1), (45.0, 1.2)] {
+            let now = start.addingTimeInterval(seconds)
+            sendHealthyStreams(at: now, rr: rr)
+            writer.checkStaleness(at: now)
+        }
+        XCTAssertEqual(manager.restarted, [.acc, .acc])
+        XCTAssertEqual(manager.reconnects, 1)
+        XCTAssertNotNil(writer.interruptionMessage)
+        send(.disconnected(generation: 1, pairingError: false))
+        send(.connected(generation: 2))
+        let recovered = start.addingTimeInterval(46)
+        sendHealthyStreams(at: recovered, rr: 1.3)
+        send(.streamReady(.hr, generation: 2))
+        send(.streamReady(.ecg, generation: 2))
+        XCTAssertFalse(writer.canStartOrthostaticTest)
+        let acc = AccSample(timestamp: 1, x: 0, y: 0, z: 1)
+        manager.packets.send(SensorEvent(timestamp: recovered, data: .accSamples(AccSamples(samples: [acc]))))
+        send(.streamReady(.acc, generation: 2))
+        XCTAssertTrue(writer.canStartOrthostaticTest)
+        XCTAssertNil(writer.interruptionMessage)
+        XCTAssertEqual(writer.captureStart, start)
+        writer.stop()
+        await fulfillment(of: [saved], timeout: 3)
+        XCTAssertEqual(intervals, [0.8, 0.9, 1.0, 1.1, 1.2, 1.3])
+        manager.events.send(.connected(generation: 3))
+        XCTAssertFalse(writer.isRunning)
+    }
+
+    @MainActor
+    func test_manualStart_duringPartialConnectionExportsOnceAfterCountdown() async throws {
+        let files = temporaryRecordingFiles()
+        let manager = TestHeartRateSensor()
+        manager.isConnected = true
+        let exported = expectation(description: "One export at warmup")
+        let saved = expectation(description: "One continuous file")
+        let writer = ContinuousRecorder(manager: manager, files: files) {
+            source, _, _, complete in
+            guard case .file(let url) = source else { return XCTFail("Expected a file") }
+            XCTAssertTrue(ContinuousBagFiles.isTestFile(url))
+            XCTAssertEqual(url.deletingLastPathComponent().lastPathComponent, "orthostatic")
+            complete(.imported)
+            saved.fulfill()
+        }
+        writer.start()
+        XCTAssertTrue(writer.isRunning)
+        XCTAssertFalse(writer.canStartOrthostaticTest)
+        manager.ready = true
+        manager.events.send(.streamReady(.acc, generation: 1))
+        XCTAssertTrue(writer.canStartOrthostaticTest)
+        let start = writer.captureStart
+        let test = OrthostaticProtocol(warmup: 60, laying: 60, standing: 60, now: Date().addingTimeInterval(-11))
+        writer.startOrthostaticTest(test, graph: HRVEventBridge(manager: manager).graphModel) {
+            exported.fulfill()
+        }
+        await fulfillment(of: [exported], timeout: 3)
+        XCTAssertEqual(writer.orthostatic.test?.stage, .preLaying)
+        writer.checkStaleness(at: Date().addingTimeInterval(301))
+        XCTAssertEqual(writer.captureStart, start)
+        writer.stop()
+        await fulfillment(of: [saved], timeout: 3)
+    }
+
+    @MainActor
+    func test_liveTest_publishesLyingBeforeClosingOneFileAndDefersRemainder() async throws {
+        let files = temporaryRecordingFiles()
+        let manager = TestHeartRateSensor()
+        manager.isConnected = true
+        manager.ready = true
+        let published = expectation(description: "Immediate lying RR")
+        let finished = expectation(description: "Countdown and test finished")
+        let released = expectation(description: "Test file import after Stop")
+        var prefix: String?
+        var imported: URL?
+        let writer = ContinuousRecorder(manager: manager, files: files) { source, _, mode, complete in
+            XCTAssertEqual(mode, .newFile)
+            switch source {
+            case .lying(let window):
+                // At the first HealthKit call, a relaunch must already recover this exact series.
+                do {
+                    let pending = files.documents.appendingPathComponent(".continuous-pending")
+                    let urls = try FileManager.default.contentsOfDirectory(at: pending, includingPropertiesForKeys: nil)
+                    let file = try XCTUnwrap(urls.first { $0.pathExtension == "partial" })
+                    let events = try SensorBagPersistence.decodeEventsFromBinary(Data(contentsOf: file))
+                    XCTAssertEqual(SensorBagPersistence.LyingWindow(events)?.series.syncPrefix, window.series.syncPrefix)
+                } catch { XCTFail(error.localizedDescription) }
+                XCTAssertNil(prefix)
+                XCTAssertEqual(window.series.beats.count, 2)
+                prefix = window.series.syncPrefix
+                complete(.imported)
+                published.fulfill()
+            case .file(let url):
+                XCTAssertNil(SensorBagPersistence.resumeOrdinaryRRAt)
+                imported = url
+                complete(.imported)
+                released.fulfill()
+            }
+        }
+        writer.start()
+        defer { writer.stop() }
+        let subscription = writer.orthostatic.$test.dropFirst().receive(on: DispatchQueue.main).sink { test in
+            if test?.stage == .laying {
+                manager.packets.send(self.packet(at: Date()))
+            }
+            if test == nil { finished.fulfill() }
+        }
+        defer { subscription.cancel() }
+        // A zero standing duration exercises the real timers without a spoken prompt.
+        let test = OrthostaticProtocol(warmup: 0, laying: 0.25, standing: 0, now: Date().addingTimeInterval(-11))
+        writer.startOrthostaticTest(test, graph: HRVEventBridge(manager: manager).graphModel)
+        await fulfillment(of: [published], timeout: 3)
+        XCTAssertEqual(writer.lyingRRStatus, .ready)
+        XCTAssertNotNil(writer.orthostatic.test)
+        await fulfillment(of: [finished], timeout: 5)
+        XCTAssertTrue(writer.isRunning)
+        XCTAssertNil(imported)
+        writer.stop()
+        await fulfillment(of: [released], timeout: 3)
+        let url = try XCTUnwrap(imported)
+        XCTAssertEqual(url.deletingLastPathComponent().lastPathComponent, "orthostatic")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path).count, 1)
+        let events = try SensorBagPersistence.decodeEventsFromBinary(Data(contentsOf: url))
+        let saved = try XCTUnwrap(SensorBagPersistence.LyingWindow(events))
+        XCTAssertEqual(saved.series.syncPrefix, prefix)
+        XCTAssertEqual(events.compactMap { event -> HRVStage? in
+            guard case .hrvStage(let stage) = event.data else { return nil }
+            return stage
+        }, [.preLaying, .laying, .waitingForStanding, .standing, .cooldown, .done])
+    }
+
+    func test_heartbeatPages_preserveEveryIntervalIncludingShortTail() {
+        let beats = (0..<8).map { (Date(timeIntervalSince1970: Double($0)), $0 != 0) }
+        let pages = SensorBagPersistence.heartbeatPages(beats, limit: 4)
+        XCTAssertTrue(pages.allSatisfy { $0.count >= HRVConstants.MIN_HEARTBEATS && $0.count <= 4 })
+        XCTAssertEqual(pages.flatMap { $0.dropFirst().map(\.0) }, beats.dropFirst().map(\.0))
+    }
+
+    func test_oneOrthostaticFile_preservesAllPacketsAndReusesPromptSyncKey() throws {
+        let recorder = SensorBagRecorder()
+        func at(_ seconds: Double) -> Date { Date(timeIntervalSince1970: 1000 + seconds) }
+        func addPacket(_ seconds: Double) { recorder.record(packet(at: at(seconds), rr: 1)) }
+
+        addPacket(0)
+        let before = try XCTUnwrap(recorder.transition(to: .preLaying, at: at(1)).closed)
+        addPacket(2)
+        XCTAssertNil(recorder.transition(to: .laying, at: at(3)).closed)
+        addPacket(4)
+        addPacket(5)
+        XCTAssertNil(recorder.transition(to: .waitingForStanding, at: at(6)).closed)
+        let prompt = try XCTUnwrap(SensorBagPersistence.LyingWindow(recorder.snapshot()))
+        addPacket(7)
+        _ = recorder.transition(to: .standing, at: at(8))
+        addPacket(9)
+        addPacket(10)
+        _ = recorder.transition(to: .cooldown, at: at(11))
+        addPacket(12)
+        let test = try XCTUnwrap(recorder.transition(to: .done, at: at(13)).closed)
+        addPacket(14)
+        let after = recorder.takeAndReset()
+
+        let files = try [before, test, after].map { bag in
+            try SensorBagPersistence.decodeEventsFromBinary(bag._serializeV1(bag.snapshot))
+        }
+        let stages = files.map { events in
+            events.compactMap { event -> HRVStage? in
+                guard case .hrvStage(let stage) = event.data else { return nil }
+                return stage
+            }
+        }
+        XCTAssertEqual(stages, [[], [.preLaying, .laying, .waitingForStanding, .standing, .cooldown, .done], []])
+        XCTAssertEqual(
+            files.flatMap { $0 }.filter { $0.recordingHealthStream == .hr }.map { $0.timestamp.timeIntervalSince(at(0)) },
+            [0, 2, 4, 5, 7, 9, 10, 12, 14]
         )
+        let series = SensorBagPersistence.rrSeries(
+            from: files[1], profile: .orthostatic, fileHash: "final", fullTest: true
+        )
+        XCTAssertEqual(series.map(\.isLying), [false, true, false])
+        XCTAssertEqual(series.map { $0.beats.filter(\.1).count }, [1, 2, 4])
+        XCTAssertEqual(Set(series.map(\.syncPrefix)).count, 3)
+        let lying = try XCTUnwrap(series.first(where: \.isLying))
+        XCTAssertEqual(lying.syncPrefix, prompt.series.syncPrefix)
+        XCTAssertEqual(lying.beats.map(\.0), prompt.series.beats.map(\.0))
+        let metadata = SensorBagPersistence.heartbeatMetadata(syncIdentifier: "id", isLying: true)
+        XCTAssertEqual(metadata["com.artemz.fitness_exporter.hrv.stage"] as? String, "laying")
+        XCTAssertEqual(metadata["com.artemz.fitness_exporter.hrv.protocol"] as? String, "orthostatic")
+        XCTAssertNil(SensorBagPersistence.heartbeatMetadata(
+            syncIdentifier: "id", isLying: false
+        )["com.artemz.fitness_exporter.hrv.stage"])
+    }
+
+    func test_heartbeatRecovery_rejectsAdjacentAndTaggedLegacyMatches() {
+        let tagged = SensorBagPersistence.heartbeatMetadata(syncIdentifier: "different-file", isLying: false)
+        XCTAssertFalse(SensorBagPersistence.canMatchLegacyHeartbeat(beatCount: 2, metadata: nil))
+        XCTAssertFalse(SensorBagPersistence.canMatchLegacyHeartbeat(beatCount: 10, metadata: tagged))
+        XCTAssertTrue(SensorBagPersistence.canMatchLegacyHeartbeat(beatCount: 10, metadata: nil))
+    }
+
+    func test_healthKitBackoff_usesOneBoundedDelayForAllPendingFiles() {
+        var backoff = HealthKitImportBackoff()
+        var now = Date()
+        for delay: TimeInterval in [60, 120, 240, 480, 900, 900] {
+            backoff.failed(at: now)
+            for _ in 0..<288 { backoff.failed(at: now.addingTimeInterval(1)) }
+            XCTAssertEqual(backoff.until, now.addingTimeInterval(delay))
+            now = backoff.until
+        }
+    }
+
+    @MainActor
+    func test_healthKitRecovery_prioritizesOnlyTheCurrentTest() async throws {
+        let files = temporaryRecordingFiles()
+        let now = Date()
+        SensorBagPersistence.resumeOrdinaryRRAt = now.addingTimeInterval(ContinuousRecorder.fileInterval)
+        for prompt in [now.addingTimeInterval(-240), now] {
+            let recorder = SensorBagRecorder()
+            _ = recorder.transition(to: .preLaying, at: prompt.addingTimeInterval(-3))
+            _ = recorder.transition(to: .laying, at: prompt.addingTimeInterval(-2))
+            recorder.record(packet(at: prompt.addingTimeInterval(-1)))
+            _ = recorder.transition(to: .waitingForStanding, at: prompt)
+            let cancelled = try XCTUnwrap(recorder.transition(to: .cancelled, at: prompt).closed)
+            _ = try files.finalize(cancelled, at: prompt)
+        }
+        let started = expectation(description: "Latest lying series is still saving")
+        var finish: ((SensorBagPersistence.ImportResult) -> Void)?
+        let writer = ContinuousRecorder(manager: TestHeartRateSensor(), files: files) {
+            source, _, _, complete in
+            guard case .lying(let window) = source else { return XCTFail("An ordinary import bypassed the hold") }
+            XCTAssertEqual(window.prompt.timeIntervalSince(now), 0, accuracy: 0.001)
+            finish = complete
+            started.fulfill()
+        }
+        writer.recoverPendingFiles()
+        await fulfillment(of: [started], timeout: 3)
+        XCTAssertEqual(writer.lyingRRStatus, .saving)
+        // An earlier save cannot update the status after the next stand prompt.
+        SensorBagPersistence.resumeOrdinaryRRAt = now.addingTimeInterval(500)
+        finish?(.imported)
+        XCTAssertNotEqual(writer.lyingRRStatus, .ready)
+    }
+
+    func test_cancelledBeforePrompt_keepsEveryRRAsOrdinary() throws {
+        let recorder = SensorBagRecorder()
+        _ = recorder.transition(to: .preLaying, at: Date())
+        recorder.record(packet(at: Date()))
+        _ = recorder.transition(to: .laying, at: Date())
+        recorder.record(packet(at: Date()))
+        let bag = try XCTUnwrap(recorder.transition(to: .cancelled, at: Date()).closed)
+        let series = SensorBagPersistence.rrSeries(
+            from: bag.snapshot, profile: .orthostatic, fileHash: "cancelled", fullTest: true
+        )
+        XCTAssertEqual(series.map(\.isLying), [false])
+        XCTAssertEqual(series.first?.beats.filter(\.1).count, 2)
+        XCTAssertTrue(recorder.currentBag().isEmpty)
+    }
+
+    @MainActor
+    func test_recovery_damagedPartialAndFinalizedFilesDoNotBlockHealthyBags() async throws {
+        let files = temporaryRecordingFiles()
+        let root = files.documents
+        let bag = SensorBag()
+        bag.addEvent(packet(at: Date()))
+        let broken = try files.finalize(bag, at: Date(timeIntervalSince1970: 1))
+        let brokenPartial = root.appendingPathComponent(".continuous-pending/broken.partial")
+        let truncated = Data([1, 0, 0, 0])
+        try truncated.write(to: broken)
+        try truncated.write(to: brokenPartial)
+        let good = SensorBag()
+        good.addEvent(packet(at: Date()))
+        try files.checkpoint(good)
+        var failed: [URL] = []
+        let recovered = try files.recover { url, _ in failed.append(url) }
+        XCTAssertEqual(failed, [brokenPartial])
+        XCTAssertEqual(recovered.count, 2)
+        let saved = try XCTUnwrap(recovered.last)
+        let delivered = expectation(description: "Healthy checkpoint recovered")
+        let writer = ContinuousRecorder(manager: TestHeartRateSensor(), files: files) {
+            source, _, _, complete in
+            guard case .file(let url) = source else { return XCTFail("Expected a file") }
+            XCTAssertEqual(url, saved)
+            complete(.imported)
+            delivered.fulfill()
+        }
+        writer.recoverPendingFiles()
+        await fulfillment(of: [delivered], timeout: 3)
+        // A second pass runs behind the successful receipt removal on the same serial queue.
+        writer.recoverPendingFiles()
+        let receipt = root.appendingPathComponent(".continuous-pending/\(saved.lastPathComponent).pending")
+        for _ in 0..<100 where FileManager.default.fileExists(atPath: receipt.path) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(try files.recover(), [broken])
+        XCTAssertEqual(try Data(contentsOf: brokenPartial), truncated)
+        XCTAssertEqual(try Data(contentsOf: broken), truncated)
+    }
+
+    func test_partialBag_relaunchRecoversLatestCompletePrefixExactlyOnce() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = ContinuousBagFiles(documents: root)
+        let recorder = SensorBagRecorder()
+        recorder.markCustomEvent("first")
+        try files.checkpoint(recorder.currentBag())
+        recorder.markCustomEvent("second")
+        let original = recorder.currentBag()
+        try files.checkpoint(original)
+        let expected = original._serializeV1(original.snapshot)
+        recorder.markCustomEvent("not checkpointed")
+        let recovered = try files.recover()
+        XCTAssertEqual(recovered.count, 1)
+        let url = try XCTUnwrap(recovered.first)
+        XCTAssertEqual(url.pathExtension, "bin")
+        XCTAssertEqual(url.deletingLastPathComponent().lastPathComponent, "continuous")
+        XCTAssertEqual(try Data(contentsOf: url), expected)
+        XCTAssertEqual(try files.recover(), [url])
+        try files.complete(url)
+        XCTAssertTrue(try files.recover().isEmpty)
+        XCTAssertEqual(try Data(contentsOf: url), expected)
+    }
+
+    func test_partialBag_normalRotationReplacesCheckpointAndPreservesShortFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = ContinuousBagFiles(documents: root)
+        let recorder = SensorBagRecorder()
+        recorder.markCustomEvent("first")
+        try files.checkpoint(recorder.currentBag())
+        recorder.markCustomEvent("tail")
+        let date = Date(timeIntervalSince1970: 300)
+        let firstBag = recorder.takeAndReset()
+        let first = try files.finalize(firstBag, at: date)
+        recorder.markCustomEvent("next")
+        let second = try files.finalize(recorder.takeAndReset(), at: date)
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(try Data(contentsOf: first), firstBag._serializeV1(firstBag.snapshot))
+        XCTAssertEqual(Set(try files.recover()), [first, second])
+        try files.complete(first)
+        try files.complete(second)
+        XCTAssertTrue(try files.recover().isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: first.deletingLastPathComponent().path).count, 2)
+    }
+
+    @MainActor
+    func test_orthostaticCountdown_cancelWritesNoMarkerEvenAcrossRotation() {
+        let base = Date(timeIntervalSince1970: 290)
+        let recorder = SensorBagRecorder()
+        recorder.markCustomEvent("before", at: base)
+        let guidance = OrthostaticHRV()
+        guidance.start(OrthostaticProtocol(warmup: 2, laying: 60, standing: 60)) { stage, date, location in
+            recorder.transition(to: stage, at: date, location: location).metrics
+        }
+        var test = OrthostaticProtocol(warmup: 2, laying: 60, standing: 60, now: base)
+        XCTAssertNil(test.advance(at: base.addingTimeInterval(9.999)))
+        XCTAssertEqual(recorder.takeAndReset().snapshot.count, 1)
+        guidance.cancel()
+        XCTAssertNil(guidance.test)
+        XCTAssertNil(test.cancel())
+        XCTAssertNil(test.advance(at: base.addingTimeInterval(10)))
+        XCTAssertTrue(recorder.snapshot().isEmpty)
+    }
+
+    func test_orthostaticProtocol_waitsForConfirmationAndFinishesOnce() {
+        let base = Date(timeIntervalSince1970: 0)
+        var test = OrthostaticProtocol(warmup: 2, laying: 60, standing: 60, now: base)
+        XCTAssertNil(test.advance(at: base, confirmStanding: true))
+        XCTAssertEqual(test.advance(at: base.addingTimeInterval(10)), .preLaying)
+        XCTAssertEqual(test.advance(at: base.addingTimeInterval(12)), .laying)
+        XCTAssertEqual(test.advance(at: base.addingTimeInterval(72)), .waitingForStanding)
+        var abandoned = test
+        XCTAssertNil(abandoned.advance(at: base.addingTimeInterval(371)))
+        XCTAssertEqual(abandoned.advance(at: base.addingTimeInterval(372)), .cancelled)
+        XCTAssertNil(abandoned.advance(at: base.addingTimeInterval(373), confirmStanding: true))
+
+        XCTAssertNil(test.advance(at: base.addingTimeInterval(80)))
+        XCTAssertEqual(test.advance(at: base.addingTimeInterval(81), confirmStanding: true), .standing)
+        XCTAssertNil(test.advance(at: base.addingTimeInterval(82), confirmStanding: true))
+        XCTAssertEqual(test.advance(at: base.addingTimeInterval(141)), .cooldown)
+        XCTAssertEqual(test.advance(at: base.addingTimeInterval(143)), .done)
+        XCTAssertNil(test.advance(at: base.addingTimeInterval(144)))
+        XCTAssertNil(test.cancel())
+    }
+
+    func test_orthostaticProtocol_zeroDurationsDoNotWaitForStanding() {
+        let base = Date(timeIntervalSince1970: 0)
+        let now = base.addingTimeInterval(10)
+        var test = OrthostaticProtocol(warmup: 0, laying: 0, standing: 0, now: base)
+        XCTAssertEqual(test.advance(at: now), .preLaying)
+        XCTAssertEqual(test.advance(at: now), .laying)
+        XCTAssertEqual(test.advance(at: now), .waitingForStanding)
+        XCTAssertEqual(test.advance(at: now), .standing)
+        XCTAssertEqual(test.advance(at: now), .cooldown)
+        XCTAssertEqual(test.cancel(), .cancelled)
+        XCTAssertNil(test.advance(at: now.addingTimeInterval(2)))
+    }
+
+    func test_orthostaticMeasurement_spansContinuousFilesWithoutDuplicatingPackets() throws {
+        // Same timestamps and packets as the Overfit ingestion test.
+        let recorder = SensorBagRecorder()
+        func packet(_ second: TimeInterval, _ intervals: [Double]) {
+            let sample = HRSample(
+                value: 60, contactSupported: nil, contactDetected: nil,
+                energyExpended: nil, rrIntervals: intervals
+            )
+            recorder.record(SensorEvent(
+                timestamp: Date(timeIntervalSince1970: second),
+                data: .hrSamples(HRSamples(samples: [sample]))
+            ))
+        }
+
+        @discardableResult
+        func mark(_ second: TimeInterval, _ stage: HRVStage) -> [HRVStage: StageMetrics]? {
+            recorder.markHRVProtocolStage(stage, at: Date(timeIntervalSince1970: second))
+        }
+
+        packet(297, [1])
+        mark(297, .preLaying)
+        mark(298, .laying)
+        packet(300, [1, 1.25, 0.75])
+        let first = recorder.takeAndReset()
+        packet(301, [1])
+        mark(302, .waitingForStanding)
+        packet(302, [1])
+        packet(304, [1])
+        mark(305, .standing)
+        packet(306, [0.75, 0.75])
+        mark(307, .cooldown)
+        packet(307, [1])
+        let metrics = try XCTUnwrap(mark(309, .done))
+        packet(310, [1])
+        let second = recorder.takeAndReset()
+        let laying = try XCTUnwrap(metrics[.laying])
+        XCTAssertEqual(laying.meanHR, 60)
+        XCTAssertEqual(laying.rmssd, 1000 * sqrt(0.125), accuracy: 0.00001)
+        XCTAssertEqual(metrics[.standing]?.meanHR, 80)
+        XCTAssertEqual(metrics[.standing]?.rmssd, 0)
+        let events = first.snapshot + second.snapshot
+        XCTAssertEqual(events.count, 14)
+        XCTAssertEqual(events.filter { $0.recordingHealthStream == .hr }.count, 8)
+        XCTAssertEqual(
+            events.compactMap { event -> HRVStage? in
+                guard case .hrvStage(let stage) = event.data else { return nil }
+                return stage
+            },
+            [.preLaying, .laying, .waitingForStanding, .standing, .cooldown, .done]
+        )
+
+        // Neither a cancelled test nor a later one can reuse the previous RR windows.
+        mark(320, .preLaying)
+        mark(321, .laying)
+        packet(323, [1, 1])
+        XCTAssertNil(mark(324, .cancelled))
+        XCTAssertNil(mark(325, .done))
+        recorder.markCustomEvent("still running")
+        XCTAssertEqual(recorder.snapshot().count, 5)
+        mark(330, .preLaying)
+        mark(331, .laying)
+        packet(332, [1])
+        XCTAssertTrue(try XCTUnwrap(mark(333, .done)).isEmpty)
     }
 
     func test_ECGWindow_loadsAcrossFinalizedFilesAndPreservesBytes() throws {

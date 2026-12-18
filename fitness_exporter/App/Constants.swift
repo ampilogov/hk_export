@@ -10,8 +10,8 @@ enum UserDefaultsKeys {
     static let HRV_LAYING_DURATION = "hrvLayingDuration"
     static let HRV_STANDING_DURATION = "hrvStandingDuration"
     static let HRV_WARMUP_DURATION = "hrvWarmupDuration"
-    static let HRV_RECORDING_DURATION = "hrvRecordingDuration"
-    static let HRV_RECORDING_INTERVAL = "hrvRecordingInterval"
+    static let HRV_RR_RESUME_AT = "hrvRRResumeAt"
+    static let CONTINUOUS_RECORDING_DEVICE = "continuousRecordingDevice"
     static let RECORDING_WATCHDOG_DELAY_SECONDS = "recordingWatchdogDelaySeconds"
     static let ACTIVE_CONTINUOUS_RECORDING = "activeContinuousRecording"
     static let ECG_EXPORT_DIRECTORY_BOOKMARK = "ecgExportDirectoryBookmark"
@@ -19,7 +19,8 @@ enum UserDefaultsKeys {
 }
 
 enum HRVConstants {
-    static let MIN_HEARTBEATS = 10
+    // One RR interval needs two beats. Short files can occur at test and gap boundaries.
+    static let MIN_HEARTBEATS = 2
 }
 
 class ExportConstants {
